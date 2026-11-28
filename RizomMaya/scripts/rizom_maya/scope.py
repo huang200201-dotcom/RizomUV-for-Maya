@@ -92,27 +92,42 @@ def _target(mesh, kinds, mode, scope):
     for f,(verts,uvrow) in enumerate(zip(mesh.faces,mesh.uv_faces)):
         for k,u in enumerate(uvrow):
             refs.setdefault(u, count+k)
-            if obj or f in faces or verts[k] in vertices:
-                selected.add(u)
-            nxt = (k+1) % len(verts)
-            if tuple(sorted((verts[k],verts[nxt]))) in edge_vertices:
-                selected.update((u,uvrow[nxt]))
-                edge_refs.append((f,k))
+        if f in faces:
+            selected.update(uvrow)
+        elif vertices:
+            selected.update(u for v,u in zip(verts,uvrow) if v in vertices)
+        if edge_vertices:
+            for k,u in enumerate(uvrow):
+                nxt = (k+1) % len(verts)
+                a,b = verts[k],verts[nxt]
+                if ((a,b) if a < b else (b,a)) in edge_vertices:
+                    selected.update((u,uvrow[nxt]))
+                    edge_refs.append((f,k))
         count += len(verts)
-    if not selected and not from_geometry:
-        raise ValueError("所选组件没有可处理的 UV。")
     if selected.difference(refs):
         raise ValueError("选区包含未分配给面的 UV。")
-    _, shells = fn.getUvShellsIds(mesh.uv_set)
-    touched = {shells[u] for u in selected}
+    if obj:
+        selected = set(refs)
+    if not selected and not from_geometry:
+        raise ValueError("所选组件没有可处理的 UV。")
+    shell_count, native_shells = fn.getUvShellsIds(mesh.uv_set)
+    shells = list(native_shells)
+    full = len(selected) == len(refs)
+    all_shells = full or (shell_count == 1 and bool(selected))
+    touched = set() if all_shells else {shells[u] for u in selected}
     shell_seeds = {}
     all_faces = []
     for f,row in enumerate(mesh.uv_faces):
-        if row and shells[row[0]] in touched:
+        if row and (all_shells or shells[row[0]] in touched):
             shell_seeds.setdefault(shells[row[0]], f)
             all_faces.append(f)
     expand = scope == "shell" or mode in ISLAND_OPS
-    shell_uvs = {u for u in refs if shells[u] in touched}
+    if full:
+        shell_uvs = selected
+    elif all_shells:
+        shell_uvs = set(refs)
+    else:
+        shell_uvs = {u for u in refs if shells[u] in touched}
     if expand:
         selected = shell_uvs
     if mode == "unpin_all":
@@ -140,7 +155,7 @@ def _target(mesh, kinds, mode, scope):
     saved, metadata, sig, marks = _marks(mesh, mode in MARKS or mode == "topo_group")
     primitive = "Island" if expand or obj else "Polygon" if faces and len(kinds)==1 else "Edge" if edges and len(kinds)==1 else "Vertex"
     return Target(mesh, selected, [refs[u] for u in sorted(selected)], sorted(set(edge_refs)),
-                  selected_faces, sorted(shell_seeds.values()), selected == set(refs), obj,
+                  selected_faces, sorted(shell_seeds.values()), len(selected) == len(refs), obj,
                   "、".join(k + (str(len(v)) if k != "模型" else "") for k,v in kinds.items()),
                   saved, metadata, sig, marks, primitive, selected == shell_uvs)
 
@@ -609,7 +624,9 @@ def compose(targets, raw, mode):
         for i in forward if all_native else t.selected:
             value = coords[forward[i]]
             # Native OBJ serializes to seven significant figures. Keep unmodified Maya floats exact.
-            if any(abs(a-b) > max(5e-8, 5e-7*max(abs(a),abs(b))) for a,b in zip(uv[i],value)):
+            u,v = uv[i]
+            if not (math.isclose(u,value[0],rel_tol=5e-7,abs_tol=5e-8) and
+                    math.isclose(v,value[1],rel_tol=5e-7,abs_tol=5e-8)):
                 uv[i] = value
         results.append((uv,t.mesh.uv_faces))
     return results

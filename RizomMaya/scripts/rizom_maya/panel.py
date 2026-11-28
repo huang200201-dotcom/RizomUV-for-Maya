@@ -11,7 +11,7 @@ try:
 except ImportError:
     from shiboken2 import isValid, wrapInstance
 
-from . import arrangement as ar, autoseams, engine, host, link, scope
+from . import arrangement as ar, autoseams, direct_transform, engine, host, link, scope
 from .palette import ACTIONS, DEFAULTS, Palette, C, W, button, hbox, number
 
 
@@ -61,6 +61,8 @@ class Panel(Palette):
         self.selection = {}
         self.clock = C.QTimer(self)
         self.clock.timeout.connect(self.poll)
+        self.result_events = C.QFileSystemWatcher(self)
+        self.result_events.directoryChanged.connect(self.result_changed)
         self.selection_timer = C.QTimer(self)
         self.selection_timer.setSingleShot(True)
         self.selection_timer.timeout.connect(self.refresh_selection)
@@ -213,6 +215,7 @@ class Panel(Palette):
 
     def _connect(self):
         self.session = link.Link(self.executable)
+        self.result_events.addPath(str(self.session.directory))
         self.connecting = True
         self.started = time.monotonic()
         self.clock.start(40)
@@ -232,6 +235,9 @@ class Panel(Palette):
         self.connecting = False
         self.clock.stop()
         if session is not None:
+            paths = self.result_events.directories()
+            if paths:
+                self.result_events.removePaths(paths)
             session.close()
 
     def toggle_link(self):
@@ -292,10 +298,20 @@ class Panel(Palette):
 
     def _submit(self):
         mode, targets, request, macro = self.active
+        coordinates = direct_transform.result(targets, request)
+        if coordinates is not None:
+            self.complete("uv", coordinates)
+            self.active = None
+            return
         self.session.run([t.mesh for t in targets], request, macro)
         self.started = time.monotonic()
-        self.clock.start(100)
+        self.clock.start(100 if self.result_events.directories() else 25)
         self.status("正在%s…" % ACTIONS[mode][0], record=False)
+
+    def result_changed(self, directory):
+        # The worker atomically renames its completion ticket in this directory.
+        if self.active and not self.connecting and self.session and Path(directory) == self.session.directory:
+            self.poll()
 
     def poll(self):
         if self.closed or self.session is None:
@@ -331,7 +347,7 @@ class Panel(Palette):
             self.clock.start(950)
         self.update_state()
 
-    def complete(self, response):
+    def complete(self, response, result=None):
         mode, targets, request, _ = self.active
         name = ACTIONS[mode][0]
         if mode == "seam_select":
@@ -392,7 +408,8 @@ class Panel(Palette):
             if response != "uv":
                 raise RuntimeError("未收到 RizomUV 的坐标结果。")
             meshes = [t.mesh for t in targets]
-            result = scope.compose(targets, engine.read_result(self.session.directory / "result.obj", meshes), mode)
+            if result is None:
+                result = scope.compose(targets, engine.read_result(self.session.directory / "result.obj", meshes), mode)
             scope.verify(targets, geometry=False)
             preserve = (lambda: scope.preserve_marks(targets,result,keep_outside=mode in ("seam_unfold","seam_pack"))) if mode in scope.TOPOLOGY_OPS else None
             kinds = host.apply(meshes, result, after_write=preserve, metadata=metadata)

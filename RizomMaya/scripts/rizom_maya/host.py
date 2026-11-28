@@ -1,6 +1,7 @@
 """Read the Maya mesh and bind verified UVs to native Maya history."""
 
 from dataclasses import dataclass
+from itertools import chain
 import math
 
 from maya import cmds
@@ -139,11 +140,17 @@ def _verify_written(snap, expected_uvs, expected_faces):
         raise ValueError("Maya 写回后的面角数量不一致。")
     # UV IDs can be renumbered. Check a bijection too, so equal coordinates
     # on separate seams cannot silently be welded or split.
-    forward, backward = {}, {}
-    expected = (x for row in expected_faces for x in row)
-    for a,b in zip(expected,ids):
-        if forward.setdefault(a,b) != b or backward.setdefault(b,a) != a:
+    expected = list(chain.from_iterable(expected_faces))
+    actual = list(ids)
+    if expected == actual:
+        pairs = ((i,i) for i in set(expected))
+    else:
+        forward = dict(zip(expected,actual))
+        if (len(set(forward.values())) != len(forward) or
+                any(forward[a] != b for a,b in zip(expected,actual))):
             raise ValueError("Maya 写回后的接缝不一致。")
+        pairs = forward.items()
+    for a,b in pairs:
         x,y = expected_uvs[a]
         if not (math.isclose(x,u[b],rel_tol=2e-6,abs_tol=2e-6) and
                 math.isclose(y,v[b],rel_tol=2e-6,abs_tol=2e-6)):
