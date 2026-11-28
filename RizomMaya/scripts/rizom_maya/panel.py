@@ -11,7 +11,7 @@ try:
 except ImportError:
     from shiboken2 import isValid, wrapInstance
 
-from . import arrangement as ar, autoseams, direct_transform, engine, host, link, scope
+from . import arrangement as ar, autoseams, direct_transform, engine, host, link, scope, uv_marks
 from .palette import ACTIONS, DEFAULTS, Palette, C, W, button, hbox, number
 
 
@@ -401,6 +401,8 @@ class Panel(Palette):
             if response != "marks":
                 raise RuntimeError("未收到 RizomUV 的约束结果。")
             changed = scope.store(targets, mode)
+            if changed and mode in ("edge_h", "edge_v", "edge_a", "edge_clear"):
+                uv_marks.invalidate()
             total = sum(len(scope.mark_change(t, mode)["pins" if mode in ("pin","unpin","unpin_all") else "edges"])
                         for t in targets)
             suffix = "   ·   共 %d 个%s" % (total, "固定点" if mode in ("pin","unpin","unpin_all") else "约束")
@@ -565,6 +567,7 @@ def attach():
     parent.destroyed.connect(_widget.dispose)
     _widget.show()
     _widget.warm_up()
+    uv_marks.start()
     return _widget
 
 

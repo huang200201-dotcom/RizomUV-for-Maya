@@ -15,6 +15,10 @@ class PanelCommand(om.MPxCommand):
 
 
 def _menu():
+    if not cmds.pluginInfo("rizomMayaPlugin", q=True, loaded=True):
+        return
+    from rizom_maya import uv_marks
+    uv_marks.start()
     if not cmds.menu("rizomMayaMainMenu",exists=True):
         parent = mel.eval("$tmpRizomMainWindow = $gMainWindow")
         if parent:
@@ -26,7 +30,7 @@ def _menu():
 
 def initializePlugin(plugin):
     from rizom_maya.host import WriteCommand
-    fn = om.MFnPlugin(plugin,"RizomMaya","1.3.4","Any")
+    fn = om.MFnPlugin(plugin,"RizomMaya","1.3.5","Any")
     fn.registerCommand("rizomUVPanel",PanelCommand)
     fn.registerCommand("rizomUVWrite",WriteCommand)
     if not cmds.about(batch=True):
@@ -34,9 +38,10 @@ def initializePlugin(plugin):
 
 
 def uninitializePlugin(plugin):
-    from rizom_maya import panel
     if not cmds.about(batch=True):
+        from rizom_maya import panel, uv_marks
         panel.close()
+        uv_marks.stop()
         if cmds.menu("rizomMayaMainMenu",exists=True):
             cmds.deleteUI("rizomMayaMainMenu",menu=True)
     om.MFnPlugin(plugin).deregisterCommand("rizomUVPanel")

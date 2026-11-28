@@ -7,7 +7,7 @@ try:
 except ImportError:
     from PySide2 import QtCore as C, QtWidgets as W
 
-from . import arrangement as ar, autoseams, glyphs
+from . import arrangement as ar, autoseams, glyphs, mark_display, scope
 
 
 # The visible names double as undo/status labels. Tooltips describe the actual scope.
@@ -22,10 +22,10 @@ ACTIONS = {
     "density": ("应用", "分别缩放每个选中的 UV 壳，使其达到左侧的目标密度。"),
     "cut": ("切开", "沿所选边切开当前 UV 集。可在设置中开启切缝后展开。"),
     "weld": ("焊接", "焊接所选边两侧的 UV 接缝。可在设置中开启焊接后展开。"),
-    "edge_h": ("水平约束", "给所选边添加水平方向约束，随后展开或优化。"),
-    "edge_v": ("垂直约束", "给所选边添加垂直方向约束，随后展开或优化。"),
-    "edge_a": ("沿线约束", "给选中的边链添加对齐约束，随后展开或优化。"),
-    "edge_clear": ("解除约束", "解除所选边的方向约束。"),
+    "edge_h": ("水平约束", "给所选边添加水平约束。UV 编辑器用青蓝线标出，展开和优化时生效。"),
+    "edge_v": ("垂直约束", "给所选边添加垂直约束。UV 编辑器用橙线标出，展开和优化时生效。"),
+    "edge_a": ("沿线约束", "给所选边链添加对齐约束。UV 编辑器用紫线标出，展开和优化时生效。"),
+    "edge_clear": ("解除约束", "解除所选边的方向约束，并清除对应的彩色标记。"),
     "pin": ("固定点", "固定所选 UV 在展开、优化时的位置。"),
     "unpin": ("解除固定", "解除所选 UV 上的固定点。"),
     "unpin_all": ("清除全部固定点", "清除所选模型当前 UV 集上的全部固定点。可撤销。"),
@@ -649,6 +649,9 @@ class Palette(W.QWidget):
         title, tip = ACTIONS[key]
         item = W.QToolButton()
         item.setObjectName(style)
+        edge_color = mark_display.EDGE_COLORS.get(scope.MARKS.get(key))
+        if edge_color:
+            item.setStyleSheet("QToolButton:enabled { border-bottom: 2px solid %s; }" % edge_color)
         item.setText(title)
         item.setToolTip(tip)
         item.setAccessibleName(title)
