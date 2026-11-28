@@ -153,7 +153,7 @@ class Panel(Palette):
             self.status(str(exc),error=True)
 
     def update_state(self):
-        busy = bool(self.active or self.connecting)
+        busy = self.active is not None
         selected = bool(self.selection)
         kinds = {kind for item in self.selection.values() for kind in item}
         whole = self.prefs["scope"] == "object" or "模型" in kinds
@@ -177,11 +177,13 @@ class Panel(Palette):
         for control in self.scopes.values():
             control.setEnabled(not busy)
         self.settings_button.setEnabled(not busy)
-        self.link_button.setEnabled(not busy)
-        self.cancel_button.setVisible(busy)
+        self.link_button.setEnabled(not busy and not self.connecting)
+        self.cancel_button.setVisible(busy or self.connecting)
+        self.cancel_button.setToolTip("取消这次计算" if busy else "停止后台预热")
         connected = self.session is not None and not self.connecting
-        self.link_button.setText("◌  连接中" if self.connecting else "●  已连接" if connected else "○  自动连接")
-        self.link_button.setToolTip("断开与本机 RizomUV 的连接" if connected else "连接本机 RizomUV。执行工具时也会自动连接。")
+        self.link_button.setText("◌  预热中" if self.connecting else "●  已连接" if connected else "○  连接")
+        self.link_button.setToolTip("正在后台预热 RizomUV" if self.connecting else
+                                    "断开与本机 RizomUV 的连接" if connected else "连接并预热本机 RizomUV")
         if self.link_button.property("connected") != connected:
             self.link_button.setProperty("connected", connected)
             _refresh_style(self.link_button)
@@ -213,8 +215,17 @@ class Panel(Palette):
         self.session = link.Link(self.executable)
         self.connecting = True
         self.started = time.monotonic()
-        self.clock.start(100)
-        self.status("正在连接本机 RizomUV…", record=False)
+        self.clock.start(40)
+        self.status("正在后台预热 RizomUV…", record=False)
+
+    def warm_up(self):
+        if self.closed or self.session is not None:
+            return
+        try:
+            self._connect()
+        except Exception as exc:
+            self.status(str(exc), error=True)
+        self.update_state()
 
     def _disconnect(self):
         session, self.session = self.session, None
@@ -224,20 +235,20 @@ class Panel(Palette):
             session.close()
 
     def toggle_link(self):
-        if self.active or self.connecting:
+        if self.closed or self.active or self.connecting:
+            return
+        if self.session is None:
+            self.warm_up()
             return
         try:
-            if self.session:
-                self._disconnect()
-                self.status("已断开连接")
-            else:
-                self._connect()
+            self._disconnect()
+            self.status("已断开连接")
         except Exception as exc:
             self.status(str(exc), error=True)
         self.update_state()
 
     def start(self, mode):
-        if self.active or self.connecting or self.closed:
+        if self.active or self.closed:
             return
         try:
             mode = {"horizontal": "straight_h", "vertical": "straight_v"}.get(mode, mode)
@@ -270,6 +281,8 @@ class Panel(Palette):
                 self._disconnect()
             if self.session is None:
                 self._connect()
+            if self.connecting:
+                self.status("正在后台预热，随后执行%s…" % ACTIONS[mode][0], record=False)
             else:
                 self._submit()
         except Exception as exc:
@@ -298,8 +311,11 @@ class Panel(Palette):
                     self.status("正在%s…   %d 秒" % (ACTIONS[self.active[0]][0], elapsed), record=False)
                 return
             if self.connecting:
+                if response != "ready":
+                    raise RuntimeError("RizomUV 未返回有效的预热结果。请重新连接。")
                 self.connecting = False
                 if self.active:
+                    scope.verify(self.active[1])
                     self._submit()
                 else:
                     self.status("已连接本机 RizomUV")
@@ -398,9 +414,10 @@ class Panel(Palette):
 
     def cancel(self):
         if self.active or self.connecting:
+            message = "已取消本次计算" if self.active else "已停止后台预热"
             self.active = None
             self._disconnect()
-            self.status("已取消本次计算")
+            self.status(message)
             self.update_state()
 
     def scene_change(self, *_):
@@ -408,7 +425,14 @@ class Panel(Palette):
             self.fixed_source = self.first_component = self.first_marker = None
             self.seam_preview = None
             self.source_button.setText("取源")
-            self.cancel()
+            if self.active:
+                self.active = None
+                if self.connecting:
+                    self.status("已取消旧场景的操作，正在后台预热 RizomUV…")
+                    self.update_state()
+                else:
+                    self._disconnect()
+                    self.warm_up()
             self.schedule_selection()
 
     def dispose(self, *_):
@@ -486,9 +510,11 @@ class Panel(Palette):
             if exe and (not Path(exe).is_file() or Path(exe).name.lower() != "rizomuv.exe"):
                 self.status("设置未保存。请选择已安装的 rizomuv.exe。", error=True)
                 return
-            if exe != self.executable:
+            exe = exe or engine.default_executable()
+            path_changed = exe != self.executable
+            if path_changed:
                 self._disconnect()
-                self.executable = exe or engine.default_executable()
+                self.executable = exe
                 self.reload_icons(self.executable)
                 cmds.optionVar(stringValue=(EXE_PREF,self.executable))
                 from . import shelf
@@ -498,7 +524,10 @@ class Panel(Palette):
             self.prefs["sym_axis"] = axis.currentText()
             cmds.optionVar(stringValue=(PREF,json.dumps(self.prefs)))
             self.status("设置已保存")
-            self.update_state()
+            if path_changed:
+                self.warm_up()
+            else:
+                self.update_state()
 
 
 def release(*_):
@@ -518,6 +547,7 @@ def attach():
     parent.layout().addWidget(_widget)
     parent.destroyed.connect(_widget.dispose)
     _widget.show()
+    _widget.warm_up()
     return _widget
 
 

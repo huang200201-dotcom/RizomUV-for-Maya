@@ -7,6 +7,7 @@ import tempfile
 import time
 
 from . import engine
+from .background_window import BackgroundWindow
 
 
 def lua(value):
@@ -42,11 +43,12 @@ class Link:
             self._send('return "ready"')
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            si.wShowWindow = 7
+            si.wShowWindow = 0  # SW_HIDE, including the initial frame.
             self.process = subprocess.Popen('"%s" -cfi "%s"' % (exe, self.watch.as_posix()),
                                             executable=str(exe), cwd=str(self.directory), shell=False,
                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                             stderr=subprocess.DEVNULL, startupinfo=si)
+            self.window = BackgroundWindow(self.process.pid)
         except BaseException:
             self.close()
             raise
@@ -69,6 +71,7 @@ assert(os.rename(%s, %s))
 """ % (self.serial, self.serial, body, lua(part.as_posix()), lua(part.as_posix()), lua(status.as_posix()))
         self._publish(src)
         self.pending = status
+        self.read_blocked_since = None
         self.pending_source = src
         self.retries = 0
         self.last_publish = time.monotonic()
@@ -82,14 +85,31 @@ assert(os.rename(%s, %s))
 
     def poll(self):
         """None means busy. Return the result string exactly once on success."""
+        alive = self.process is not None and self.process.poll() is None
+        if alive:
+            self.window.update()
         if self.pending and self.pending.is_file():
-            path, self.pending = self.pending, None
-            value = path.read_text(encoding="utf-8", errors="replace")
-            path.unlink()
+            path = self.pending
+            try:
+                value = path.read_text(encoding="utf-8", errors="replace")
+            except PermissionError:
+                # Windows can briefly deny access immediately after the rename.
+                now = time.monotonic()
+                if self.read_blocked_since is None:
+                    self.read_blocked_since = now
+                if alive and now - self.read_blocked_since < 2:
+                    return None
+                self.pending = None
+                raise
+            self.pending = None
+            try:
+                path.unlink(missing_ok=True)
+            except PermissionError:
+                pass  # Unique ticket, removed with the session directory at close.
             if not value.startswith("OK "):
                 raise RuntimeError(value.removeprefix("ERROR "))
             return value[3:]
-        if self.process is None or self.process.poll() is not None:
+        if not alive:
             raise RuntimeError("RizomUV 进程已退出。检查启动路径和授权后可重新连接。")
         if self.pending and self.retries < 2 and time.monotonic()-self.last_publish > 3*(self.retries+1):
             # An editor notification can be coalesced. The native ticket makes delivery idempotent.

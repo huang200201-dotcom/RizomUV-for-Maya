@@ -166,7 +166,7 @@ class Palette(W.QWidget):
         header.setContentsMargins(12, 7, 12, 8)
         header.setSpacing(6)
         row = hbox()
-        self.link_button = button("○  自动连接", "连接本机 RizomUV。第一次执行工具也会自动连接。", self.toggle_link, "link")
+        self.link_button = button("○  连接", "连接并预热本机 RizomUV", self.toggle_link, "link")
         row.addWidget(self.link_button)
         row.addStretch()
         row.addWidget(button("UV 编辑器", "打开 Maya UV 编辑器", self.uv_editor, "quiet"))
