@@ -81,10 +81,171 @@ local function save_compact_uv(output, force_topo, state)
     state.coords_n = n_coords
 end
 
+local function weld_with_align(edges, anchor_face, state, task, select_ids)
+    -- Align opposite islands onto anchor seam edges before welding, matching RizomUV's
+    -- interactive Move & Weld behavior (first-clicked island stays fixed).
+    local face_isl = ZomGet("Lib.Mesh.PolyIDToIslandIDs")
+    local anchor_isl = anchor_face and face_isl[anchor_face + 1] or nil
+    local sizes = state.sizes
+    if not sizes then
+        sizes = ZomGet("Lib.Mesh.PolygonSizes")
+        state.sizes = sizes
+    end
+    local uncut = state.uncut
+    if not uncut then
+        uncut = ZomGet("Lib.MeshUncut.PolygonVertIDs")
+        state.uncut = uncut
+    end
+    local offsets, off = {}, 0
+    for f = 1, #sizes do
+        offsets[f - 1] = off
+        off = off + sizes[f]
+    end
+    local function edge_key(f, k)
+        local n = sizes[f + 1]
+        local base = offsets[f]
+        local a = uncut[base + k + 1]
+        local b = uncut[base + ((k + 1) % n) + 1]
+        if a < b then return a .. ":" .. b else return b .. ":" .. a end
+    end
+
+    -- Collect selected poly-edges grouped by uncut 3D edge.
+    local sel_by_key = {}
+    local sel_keys = {}
+    for i = 1, #edges, 2 do
+        local f, k = edges[i], edges[i + 1]
+        local key = edge_key(f, k)
+        local list = sel_by_key[key]
+        if not list then
+            list = {}
+            sel_by_key[key] = list
+            sel_keys[#sel_keys + 1] = key
+        end
+        list[#list + 1] = {f = f, k = k, isl = face_isl[f + 1]}
+    end
+
+    -- Find opposite faces for single-sided UV selections so we know which island moves.
+    local need_opp = {}
+    local has_single = false
+    for _, key in ipairs(sel_keys) do
+        if #sel_by_key[key] == 1 then
+            need_opp[key] = true
+            has_single = true
+        end
+    end
+    local opp_by_key = {}
+    if has_single then
+        for f = 0, #sizes - 1 do
+            local n = sizes[f + 1]
+            local base = offsets[f]
+            for k = 0, n - 1 do
+                local a = uncut[base + k + 1]
+                local b = uncut[base + ((k + 1) % n) + 1]
+                local key = a < b and (a .. ":" .. b) or (b .. ":" .. a)
+                if need_opp[key] then
+                    local s = sel_by_key[key][1]
+                    if f ~= s.f then
+                        opp_by_key[key] = {f = f, k = k, isl = face_isl[f + 1]}
+                    end
+                end
+            end
+        end
+    end
+
+    -- Build directed adjacency (u_isl -> v_isl) with anchor-side poly-edges and explicit anchor flags.
+    local adj = {}
+    local pair_edges = {}
+    local explicit_anchor = {}
+    local involved = {}
+    local function add_link(a_isl, b_isl, f, k)
+        involved[a_isl] = true
+        involved[b_isl] = true
+        adj[a_isl] = adj[a_isl] or {}
+        adj[a_isl][b_isl] = true
+        local pk = a_isl .. ">" .. b_isl
+        local pe = pair_edges[pk]
+        if not pe then pe = {}; pair_edges[pk] = pe end
+        pe[#pe + 1] = f
+        pe[#pe + 1] = k
+    end
+
+    for _, key in ipairs(sel_keys) do
+        local list = sel_by_key[key]
+        if #list >= 2 then
+            local e1, e2 = list[1], list[2]
+            if e1.isl ~= e2.isl then
+                add_link(e1.isl, e2.isl, e1.f, e1.k)
+                add_link(e2.isl, e1.isl, e2.f, e2.k)
+            end
+        elseif #list == 1 then
+            local e1 = list[1]
+            local e2 = opp_by_key[key]
+            if e2 and e1.isl ~= e2.isl then
+                explicit_anchor[e1.isl] = true
+                add_link(e1.isl, e2.isl, e1.f, e1.k)
+                add_link(e2.isl, e1.isl, e2.f, e2.k)
+            end
+        end
+    end
+
+    -- Compute island UV areas for deterministic root selection (explicit anchor > largest UV area).
+    local area = {}
+    local nodes = {}
+    for isl in pairs(involved) do
+        nodes[#nodes + 1] = isl
+        local ok_a, a = pcall(ZomEval, "Lib.Mesh.Islands." .. isl .. ".GetAreaUVW")
+        area[isl] = (ok_a and type(a) == "number") and a or 0
+    end
+    table.sort(nodes, function(a, b)
+        local pa = (a == anchor_isl) and 2 or (explicit_anchor[a] and 1 or 0)
+        local pb = (b == anchor_isl) and 2 or (explicit_anchor[b] and 1 or 0)
+        if pa ~= pb then return pa > pb end
+        if math.abs(area[a] - area[b]) > 1e-12 then return area[a] > area[b] end
+        return a < b
+    end)
+
+    -- Traverse each connected component as a spanning tree so chains stitch cleanly without swapping.
+    local visited = {}
+    for _, root in ipairs(nodes) do
+        if not visited[root] then
+            visited[root] = true
+            local queue = {root}
+            local head = 1
+            while head <= #queue do
+                local cur = queue[head]
+                head = head + 1
+                local nbrs = {}
+                for nb in pairs(adj[cur] or {}) do
+                    if not visited[nb] then nbrs[#nbrs + 1] = nb end
+                end
+                table.sort(nbrs, function(a, b)
+                    if math.abs(area[a] - area[b]) > 1e-12 then return area[a] > area[b] end
+                    return a < b
+                end)
+                for _, nb in ipairs(nbrs) do
+                    visited[nb] = true
+                    local pe = pair_edges[cur .. ">" .. nb]
+                    if pe and #pe > 0 then
+                        select_ids("Edge", pe)
+                        pcall(task, "Deform", {
+                            PrimType="Edge", WorkingSet="Visible",
+                            CenterMode="BBox", Geometrical="TransformIslandsByEdgePairs"
+                        })
+                    end
+                    queue[#queue + 1] = nb
+                end
+            end
+        end
+    end
+
+    select_ids("Edge", edges)
+    task("Weld", {PrimType="Edge", WorkingSet="Visible"})
+end
+
 local constraints = {edge_h="EdgeH", edge_v="EdgeV", edge_a="EdgeA", edge_clear="UnConstrainEdge",
                      pin="Pin", unpin="UnPin", unpin_all="UnPin"}
 local rotations = {left=90, right=-90, half=180}
-local _state = {puv=nil, coords_n=0, groups={}}
+local _state = {puv=nil, coords_n=0, groups={}, sizes=nil, uncut=nil}
 
 return function(q, input, output, arrangement)
     local mode = q.mode
@@ -98,9 +259,15 @@ return function(q, input, output, arrangement)
         _state.puv = nil
         _state.coords_n = 0
         _state.groups = {}
+        _state.sizes = nil
+        _state.uncut = nil
         if q.size_digest then
-            check_digest(q.size_digest, ZomGet("Lib.Mesh.PolygonSizes"), "polygon sizes")
-            check_digest(q.xyz_digest, ZomGet("Lib.MeshUncut.PolygonVertIDs"), "polygon vertex order")
+            local sizes = ZomGet("Lib.Mesh.PolygonSizes")
+            local uncut = ZomGet("Lib.MeshUncut.PolygonVertIDs")
+            check_digest(q.size_digest, sizes, "polygon sizes")
+            check_digest(q.xyz_digest, uncut, "polygon vertex order")
+            _state.sizes = sizes
+            _state.uncut = uncut
         end
     elseif q.sync_uv_path then
         local fh = assert(io.open(q.sync_uv_path, "rb"))
@@ -176,9 +343,12 @@ return function(q, input, output, arrangement)
         pack(q.full)
     elseif mode=="unfold" or mode=="optimize" then
         solve(mode=="unfold" and "Unfold" or "Optimize",q.full)
-    elseif mode=="cut" or mode=="weld" then
+    elseif mode=="cut" then
         select_ids("Edge",q.edges)
-        task(mode=="cut" and "Cut" or "Weld",{PrimType="Edge",WorkingSet="Visible"})
+        task("Cut",{PrimType="Edge",WorkingSet="Visible"})
+        if q.unfold_after_cut then solve("Unfold",true) end
+    elseif mode=="weld" then
+        weld_with_align(q.edges, q.weld_anchor_face, _state, task, select_ids)
         if q.unfold_after_cut then solve("Unfold",true) end
     elseif q.auto_options then
         if q.smooth_weights then

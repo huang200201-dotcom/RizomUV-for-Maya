@@ -135,6 +135,18 @@ class _CanvasFilter(QtCore.QObject):
 
     def eventFilter(self, obj, event):
         etype = event.type()
+        if (etype == QtCore.QEvent.MouseButtonPress and obj is self._view.canvas
+                and event.button() == QtCore.Qt.LeftButton
+                and not (event.modifiers() & QtCore.Qt.AltModifier)):
+            bounds = self._view.bounds()
+            w, h = obj.width(), obj.height()
+            if bounds is not None and w > 0 and h > 0:
+                pos = event.position() if hasattr(event, "position") else event.localPos()
+                left, right, bottom, top = bounds
+                u = left + (pos.x() / w) * (right - left)
+                v = top - (pos.y() / h) * (top - bottom)
+                is_replace = not (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier))
+                self._service.record_uv_click(u, v, is_replace)
         if etype in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
             self._view.needs_place = True
             self._service.request_fast_sync()
@@ -220,6 +232,8 @@ class _Service:
         self.scan_after = 0
         self.dirty_shapes = set()
         self._fast_scheduled = False
+        self.last_uv_click = None
+        self.last_replace_click = None
         self.timer = QtCore.QTimer()
         self.timer.timeout.connect(self.tick)
         self.registered = False
@@ -230,6 +244,12 @@ class _Service:
                 self.callbacks.append(om.MEventMessage.addEventCallback(event, self.invalidate))
         for event in (om.MSceneMessage.kBeforeNew, om.MSceneMessage.kBeforeOpen):
             self.callbacks.append(om.MSceneMessage.addCallback(event, self.scene_change))
+
+    def record_uv_click(self, u, v, is_replace=True):
+        now = time.monotonic()
+        self.last_uv_click = (now, u, v)
+        if is_replace:
+            self.last_replace_click = (now, u, v)
 
     def sync_now(self):
         if self.refreshing or not self.views:
@@ -447,6 +467,23 @@ def start():
 def invalidate():
     if _service is not None:
         _service.invalidate()
+
+
+def recent_uv_click(max_age=0.8):
+    """Return (u, v) of the most recent left-click in Maya's UV Editor, or None."""
+    if _service is None or _service.last_uv_click is None:
+        return None
+    ts, u, v = _service.last_uv_click
+    if time.monotonic() - ts <= max_age:
+        return (u, v)
+    return None
+
+
+def last_replace_click():
+    """Return (timestamp, u, v) of the latest non-modifier left-click in UV Editor, or None."""
+    if _service is None:
+        return None
+    return _service.last_replace_click
 
 
 def stop():

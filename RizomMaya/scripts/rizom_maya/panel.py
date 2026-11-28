@@ -52,6 +52,7 @@ class Panel(Palette):
         super().__init__(_prefs(), parent, exe)
         self.executable = exe
         self.fixed_source = self.first_component = self.first_marker = None
+        self._first_recorded_at = 0.0
         self.seam_preview = None
         self.session = None
         self.connecting = False
@@ -114,8 +115,22 @@ class Panel(Palette):
     def remember_selection(self, *_):
         if self.closed:
             return
-        if self.seam_preview and self.seam_preview[1] != om.MGlobal.getActiveSelectionList().getSelectionStrings():
+        active = om.MGlobal.getActiveSelectionList()
+        if self.seam_preview and self.seam_preview[1] != active.getSelectionStrings():
             self.seam_preview = None
+        try:
+            retained = self.first_marker and active.hasItem(self.first_marker)
+        except (TypeError, RuntimeError):
+            retained = False
+        if not retained and active.length() == 1:
+            try:
+                _, comp = active.getComponent(0)
+                if not comp.isNull() and om.MFnSingleIndexedComponent(comp).elementCount <= 4:
+                    selection = scope.leading_face(with_marker=True, uv_click=uv_marks.recent_uv_click())
+                    self.first_component, self.first_marker = selection or (None, None)
+                    self._first_recorded_at = time.monotonic()
+            except (TypeError, RuntimeError):
+                pass
         self.schedule_selection()
 
     def refresh_selection(self):
@@ -128,8 +143,9 @@ class Panel(Palette):
             except (TypeError, RuntimeError):
                 retained = False
             if not retained:
-                selection = scope.leading_face(with_marker=True)
+                selection = scope.leading_face(with_marker=True, uv_click=uv_marks.recent_uv_click())
                 self.first_component, self.first_marker = selection or (None, None)
+                self._first_recorded_at = time.monotonic()
             self.selection = scope.selection_items(with_ids=False)
             names = list(self.selection)
             if names:
@@ -311,9 +327,18 @@ class Panel(Palette):
             self.seam_preview = None
             if targets is None:
                 targets = scope.capture(mode, self.prefs["scope"])
-            options = dict(self.prefs, as_islands=self.prefs["scope"] == "shell")
+            options = dict(self.prefs, as_islands=self.prefs["scope"] == "shell",
+                           has_fixed_source=bool(self.fixed_source))
             if mode in ar.TOPO and self.fixed_source and self.prefs["source_mode"] in ("first","visible") and scope._source_face(targets,self.fixed_source) is None:
                 raise ValueError("请把已记住的源壳加入选区，或点「已取源 ×」清除固定源。")
+            if mode == "weld" and not self.fixed_source:
+                # Re-clicking the opposite UV side of an already-selected edge does not emit SelectionChanged.
+                rep = uv_marks.last_replace_click()
+                if rep is not None and rep[0] > self._first_recorded_at:
+                    updated = scope.leading_face(with_marker=True, uv_click=(rep[1], rep[2]))
+                    if updated:
+                        self.first_component, self.first_marker = updated
+                        self._first_recorded_at = rep[0]
             request = scope.request(targets, mode, options, self.fixed_source or self.first_component)
             if mode in ("topo_select","seam_select"):
                 self.selection_at_submit = om.MGlobal.getActiveSelectionList().getSelectionStrings()
@@ -497,6 +522,7 @@ class Panel(Palette):
     def scene_change(self, *_):
         if not self.closed:
             self.fixed_source = self.first_component = self.first_marker = None
+            self._first_recorded_at = 0.0
             self.seam_preview = None
             self.source_button.setText("取源")
             if self.active:

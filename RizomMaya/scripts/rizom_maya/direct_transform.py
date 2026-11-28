@@ -372,6 +372,227 @@ def result(targets, request):
     return results
 
 
+def _shell_uv_areas(mesh, shell_ids):
+    uvs = mesh.uv
+    areas = {}
+    for fuv in mesh.uv_faces:
+        if not fuv:
+            continue
+        sid = shell_ids[fuv[0]]
+        s = 0.0
+        u_prev, v_prev = uvs[fuv[-1]]
+        for uid in fuv:
+            u_cur, v_cur = uvs[uid]
+            s += u_prev * v_cur - u_cur * v_prev
+            u_prev, v_prev = u_cur, v_cur
+        areas[sid] = areas.get(sid, 0.0) + abs(s) * 0.5
+    return areas
+
+
+def _apply_weld(targets, request):
+    """Local Move & Weld: 2D Procrustes similarity alignment + exact UV topology weld."""
+    if request.get("unfold_after_cut", False):
+        return None
+    anchor_global = request.get("weld_anchor_face")
+    results = []
+    face_base = 0
+    for target in targets:
+        mesh = target.mesh
+        n_faces = len(mesh.faces)
+        anchor_local = None
+        if anchor_global is not None and face_base <= anchor_global < face_base + n_faces:
+            anchor_local = anchor_global - face_base
+        face_base += n_faces
+
+        if not target.edges:
+            results.append((list(mesh.uv), list(mesh.uv_faces)))
+            continue
+
+        shell_ids = _shell_ids(target)
+        anchor_isl = (shell_ids[mesh.uv_faces[anchor_local][0]]
+                      if anchor_local is not None and mesh.uv_faces[anchor_local] else None)
+
+        # Group selected poly-edges by uncut 3D edge (v_min, v_max).
+        sel_by_key = {}
+        sel_keys = []
+        for f, k in target.edges:
+            fv = mesh.faces[f]
+            fuv = mesh.uv_faces[f]
+            m = len(fv)
+            v0, v1 = fv[k], fv[(k + 1) % m]
+            u0, u1 = fuv[k], fuv[(k + 1) % m]
+            key = (v0, v1) if v0 < v1 else (v1, v0)
+            entry = (f, shell_ids[fuv[0]], v0, v1, u0, u1)
+            lst = sel_by_key.get(key)
+            if lst is None:
+                sel_by_key[key] = [entry]
+                sel_keys.append(key)
+            else:
+                lst.append(entry)
+
+        # For single-sided UV selections, locate the opposite face sharing that 3D edge.
+        need_opp = {key for key in sel_keys if len(sel_by_key[key]) == 1}
+        opp_by_key = {}
+        if need_opp:
+            for f, (fv, fuv) in enumerate(zip(mesh.faces, mesh.uv_faces)):
+                if not fuv:
+                    continue
+                m = len(fv)
+                for k in range(m):
+                    v0, v1 = fv[k], fv[(k + 1) % m]
+                    key = (v0, v1) if v0 < v1 else (v1, v0)
+                    if key in need_opp and f != sel_by_key[key][0][0]:
+                        opp_by_key[key] = (f, shell_ids[fuv[0]], v0, v1, fuv[k], fuv[(k + 1) % m])
+
+        # Build cross-island seam graph and collect all UV pairs to merge.
+        adj = {}
+        pair_corresp = {}  # (anchor_isl, moving_isl) -> dict[moving_uv] = anchor_uv
+        explicit_anchor = set()
+        involved = set()
+        weld_pairs = []  # (uv_keep_or_a, uv_other, is_cross)
+
+        def _add_pair(e_a, e_b, is_explicit_a=False):
+            _, isl_a, av0, av1, au0, au1 = e_a
+            _, isl_b, bv0, bv1, bu0, bu1 = e_b
+            matched = ((au0, bu0), (au1, bu1)) if av0 == bv0 else ((au0, bu1), (au1, bu0))
+            if isl_a == isl_b:
+                for ua, ub in matched:
+                    if ua != ub:
+                        weld_pairs.append((ua, ub, False))
+                return
+            involved.add(isl_a)
+            involved.add(isl_b)
+            if is_explicit_a:
+                explicit_anchor.add(isl_a)
+            adj.setdefault(isl_a, set()).add(isl_b)
+            adj.setdefault(isl_b, set()).add(isl_a)
+            ab = pair_corresp.setdefault((isl_a, isl_b), {})
+            ba = pair_corresp.setdefault((isl_b, isl_a), {})
+            for ua, ub in matched:
+                ab[ub] = ua
+                ba[ua] = ub
+                weld_pairs.append((ua, ub, True))
+
+        for key in sel_keys:
+            lst = sel_by_key[key]
+            if len(lst) >= 2:
+                _add_pair(lst[0], lst[1], False)
+            elif key in opp_by_key:
+                _add_pair(lst[0], opp_by_key[key], True)
+
+        coords = list(mesh.uv)
+        if involved:
+            areas = _shell_uv_areas(mesh, shell_ids)
+            shell_uvs = {}
+            for uid, sid in enumerate(shell_ids):
+                if sid in involved:
+                    shell_uvs.setdefault(sid, []).append(uid)
+
+            def _priority(sid):
+                p = 2 if sid == anchor_isl else (1 if sid in explicit_anchor else 0)
+                return (-p, -round(areas.get(sid, 0.0), 12), sid)
+
+            nodes = sorted(involved, key=_priority)
+            visited = set()
+            fixed_uvs = set()
+            for root in nodes:
+                if root in visited:
+                    continue
+                visited.add(root)
+                fixed_uvs.update(shell_uvs.get(root, ()))
+                queue = [root]
+                head = 0
+                while head < len(queue):
+                    cur = queue[head]
+                    head += 1
+                    nbrs = sorted((nb for nb in adj.get(cur, ()) if nb not in visited), key=_priority)
+                    for nb in nbrs:
+                        visited.add(nb)
+                        corresp = pair_corresp.get((cur, nb))
+                        if corresp:
+                            pts_p = [coords[um] for um in corresp]
+                            pts_q = [coords[ua] for ua in corresp.values()]
+                            m_pts = len(pts_p)
+                            px = sum(p[0] for p in pts_p) / m_pts
+                            py = sum(p[1] for p in pts_p) / m_pts
+                            qx = sum(q[0] for q in pts_q) / m_pts
+                            qy = sum(q[1] for q in pts_q) / m_pts
+                            denom = sum((p[0] - px) ** 2 + (p[1] - py) ** 2 for p in pts_p)
+                            if denom > 1e-18:
+                                c_val = sum((p[0] - px) * (q[0] - qx) + (p[1] - py) * (q[1] - qy)
+                                            for p, q in zip(pts_p, pts_q))
+                                s_val = sum((p[0] - px) * (q[1] - qy) - (p[1] - py) * (q[0] - qx)
+                                            for p, q in zip(pts_p, pts_q))
+                                a_m, b_m = c_val / denom, s_val / denom
+                                for uid in shell_uvs.get(nb, ()):
+                                    u, v = coords[uid]
+                                    du, dv = u - px, v - py
+                                    coords[uid] = (qx + a_m * du - b_m * dv, qy + b_m * du + a_m * dv)
+                            else:
+                                tx, ty = qx - px, qy - py
+                                for uid in shell_uvs.get(nb, ()):
+                                    u, v = coords[uid]
+                                    coords[uid] = (u + tx, v + ty)
+                        queue.append(nb)
+        else:
+            fixed_uvs = set()
+
+        if not weld_pairs:
+            results.append((coords, list(mesh.uv_faces)))
+            continue
+
+        # Merge welded UV IDs via Union-Find, keeping anchor shell UVs stationary.
+        parent = list(range(len(coords)))
+
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for ua, ub, _ in weld_pairs:
+            ra, rb = _find(ua), _find(ub)
+            if ra != rb:
+                if rb in fixed_uvs and ra not in fixed_uvs:
+                    ra, rb = rb, ra
+                parent[rb] = ra
+
+        groups = {}
+        for uid in range(len(coords)):
+            r = _find(uid)
+            groups.setdefault(r, []).append(uid)
+
+        # Compute merged coordinates (anchor UVs stay exact; non-anchor groups average).
+        merged_coord = {}
+        for root, members in groups.items():
+            if len(members) == 1:
+                merged_coord[root] = coords[root]
+            else:
+                anchored = [u for u in members if u in fixed_uvs]
+                src = anchored if anchored else members
+                n_s = len(src)
+                merged_coord[root] = (sum(coords[u][0] for u in src) / n_s,
+                                      sum(coords[u][1] for u in src) / n_s)
+
+        # Compact UV table and rebuild uv_faces cleanly.
+        remap = {}
+        new_uv = []
+        new_faces = []
+        for row in mesh.uv_faces:
+            out_row = []
+            for u in row:
+                r = _find(u)
+                idx = remap.get(r)
+                if idx is None:
+                    idx = len(new_uv)
+                    remap[r] = idx
+                    new_uv.append(merged_coord[r])
+                out_row.append(idx)
+            new_faces.append(tuple(out_row))
+        results.append((new_uv, new_faces))
+    return results
+
+
 def evaluate(targets, request):
     """Evaluate local-only tools immediately without waking RizomUV.
 
@@ -385,6 +606,11 @@ def evaluate(targets, request):
         a3 = sum(item[2] for item in items)
         a2 = sum(item[3] for item in items)
         return "%.14g" % (request["resolution"] * math.sqrt(a2 / a3)), None
+    if mode == "weld":
+        welded = _apply_weld(targets, request)
+        if welded is not None:
+            return "uv", welded
+        return None
     coords = result(targets, request)
     if coords is not None:
         return "uv", coords

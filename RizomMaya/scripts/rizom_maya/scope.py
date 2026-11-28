@@ -218,7 +218,56 @@ def capture(mode, scope="auto"):
     return [_target(host.Snapshot.read(host._mesh_path(name)), item, mode, scope) for name,item in shapes.items()]
 
 
-def leading_face(with_marker=False):
+def _point_seg_dist2(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-24:
+        return (px - ax) ** 2 + (py - ay) ** 2
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    cx, cy = ax + t * dx, ay + t * dy
+    return (px - cx) ** 2 + (py - cy) ** 2
+
+
+def _closest_edge_face(dag, edge_ids, uv_click):
+    """Disambiguate which side of a Maya UV seam edge was clicked using UV Editor cursor coords."""
+    if uv_click is None or not edge_ids:
+        return None
+    cu, cv = uv_click
+    fn = om.MFnMesh(dag)
+    uv_set = fn.currentUVSetName()
+    it = om.MItMeshEdge(dag)
+    best_face = None
+    best_d2 = math.inf
+    # Cap scan count so huge marquee selections remain instant.
+    for eid in list(edge_ids)[:256]:
+        it.setIndex(eid)
+        v0, v1 = fn.getEdgeVertices(eid)
+        faces = list(it.getConnectedFaces())
+        if len(faces) < 2:
+            continue
+        face_dists = []
+        for f in faces:
+            verts = list(fn.getPolygonVertices(f))
+            try:
+                i0 = verts.index(v0)
+                i1 = verts.index(v1)
+                ua, va = fn.getPolygonUV(f, i0, uv_set)
+                ub, vb = fn.getPolygonUV(f, i1, uv_set)
+            except (ValueError, RuntimeError):
+                continue
+            face_dists.append((_point_seg_dist2(cu, cv, ua, va, ub, vb), f))
+        if len(face_dists) >= 2:
+            face_dists.sort(key=lambda item: item[0])
+            d0, f0 = face_dists[0]
+            d1, _ = face_dists[1]
+            # Only disambiguate when the two sides are genuinely separated in UV space.
+            if d1 > d0 + 1e-10 and d0 < best_d2:
+                best_d2 = d0
+                best_face = f0
+    return best_face
+
+
+def leading_face(with_marker=False, uv_click=None):
     """Remember a clicked component before Maya merges later selections into an index range."""
     active = om.MGlobal.getActiveSelectionList(True)
     if not active.length():
@@ -232,10 +281,21 @@ def leading_face(with_marker=False):
             return None
         first, kind = ids[0], component.apiType()
         fn = om.MFnMesh(dag)
+        side_known = False
         if kind == om.MFn.kMeshPolygonComponent:
             face = first
-        elif kind in (om.MFn.kMeshVertComponent, om.MFn.kMeshEdgeComponent):
-            it = om.MItMeshVertex(dag) if kind == om.MFn.kMeshVertComponent else om.MItMeshEdge(dag)
+            side_known = True
+        elif kind == om.MFn.kMeshEdgeComponent:
+            picked = _closest_edge_face(dag, ids, uv_click)
+            if picked is not None:
+                face = picked
+                side_known = True
+            else:
+                it = om.MItMeshEdge(dag)
+                it.setIndex(first)
+                face = it.getConnectedFaces()[0]
+        elif kind == om.MFn.kMeshVertComponent:
+            it = om.MItMeshVertex(dag)
             it.setIndex(first)
             face = it.getConnectedFaces()[0]
         elif kind == om.MFn.kMeshMapComponent:
@@ -255,9 +315,10 @@ def leading_face(with_marker=False):
                 it.next()
             if face is None:
                 return None
+            side_known = True
         else:
             return None
-        anchor = (fn.uuid().asString(), fn.currentUVSetName(), face)
+        anchor = (fn.uuid().asString(), fn.currentUVSetName(), face, side_known)
         if with_marker:
             marker = om.MFnSingleIndexedComponent()
             obj = marker.create(kind)
@@ -637,6 +698,15 @@ def request(targets, mode, settings, anchor=None):
             cb += sum(len(row) for row in t.mesh.faces)
         fb += len(t.mesh.faces)
     data["indexed"] = indexed
+    if mode == "weld":
+        first = None
+        side_known = bool(anchor and (len(anchor) < 4 or anchor[3]))
+        if side_known or data["primitive"] != "Edge" or settings.get("has_fixed_source"):
+            first = _source_face(targets, anchor)
+            if first is None and data["primitive"] != "Edge":
+                first = _source_face(targets, leading_face())
+        if first is not None:
+            data["weld_anchor_face"] = first
     if mode in ar.TOPO:
         first = _source_face(targets, anchor)
         if first is None:
