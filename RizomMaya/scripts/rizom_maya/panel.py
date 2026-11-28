@@ -491,6 +491,8 @@ class Panel(Palette):
                 self.executable = exe or engine.default_executable()
                 self.reload_icons(self.executable)
                 cmds.optionVar(stringValue=(EXE_PREF,self.executable))
+                from . import shelf
+                shelf.install(self.executable, create=False)
             self.prefs.update({k:v.value() for k,v in values.items()})
             self.prefs.update({k:v.isChecked() for k,v in flags.items()})
             self.prefs["sym_axis"] = axis.currentText()

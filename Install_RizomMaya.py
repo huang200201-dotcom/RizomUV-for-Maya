@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 import tempfile
 import importlib
+import runpy
 
 from maya import cmds
 
@@ -17,7 +18,7 @@ def onMayaDroppedPythonFile(*args, **kwargs):
     modules = Path(cmds.internalVar(userAppDir=True)) / "modules"
     modules.mkdir(parents=True, exist_ok=True)
     mod = modules / "RizomMaya.mod"
-    spec = "+ RizomMaya 1.3.1 " + root.as_posix() + "\n"
+    spec = "+ RizomMaya 1.3.2 " + root.as_posix() + "\n"
     # Atomic replacement of this module's own registration only.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp",
                                      dir=modules, delete=False) as file:
@@ -33,11 +34,15 @@ def onMayaDroppedPythonFile(*args, **kwargs):
     if known:
         loaded_from = Path(cmds.pluginInfo("rizomMayaPlugin",query=True,path=True)).resolve()
         version = cmds.pluginInfo("rizomMayaPlugin",query=True,version=True)
-        if loaded_from != plugin or version != "1.3.1":
+        if loaded_from != plugin or version != "1.3.2":
             previous = sys.modules.get("rizom_maya.panel")
             widget = getattr(previous, "_widget", None)
             running = getattr(previous, "_active", None) or getattr(widget, "active", None)
             if running or not cmds.pluginInfo("rizomMayaPlugin",query=True,unloadOk=True):
+                if not cmds.about(batch=True):
+                    from rizom_maya import engine
+                    exe = getattr(widget, "executable", "") or engine.default_executable()
+                    runpy.run_path(str(root / "scripts/rizom_maya/shelf.py"))["install"](exe)
                 cmds.warning("已登记新版。请保存场景并重启 Maya，以保留本次会话的计算和撤销记录。")
                 return
             cmds.unloadPlugin("rizomMayaPlugin")
@@ -50,7 +55,9 @@ def onMayaDroppedPythonFile(*args, **kwargs):
         cmds.pluginInfo("rizomMayaPlugin", edit=True, remove=True)
     if scripts in sys.path:
         sys.path.remove(scripts)
-    sys.path.insert(0, scripts)
+    # Maya removes sys.path[0] when its drag-and-drop dispatcher returns.
+    from_drop = bool(sys.path) and Path(sys.path[0]).resolve() == root.parent
+    sys.path.insert(1 if from_drop else 0, scripts)
     importlib.invalidate_caches()
     cmds.loadModule(load=str(mod))
     if not known:
@@ -58,5 +65,5 @@ def onMayaDroppedPythonFile(*args, **kwargs):
     cmds.pluginInfo("rizomMayaPlugin",edit=True,autoload=True)
     cmds.pluginInfo(savePluginPrefs=True)
     if not cmds.about(batch=True):
-        from rizom_maya import show
-        show()
+        from rizom_maya import shelf, show
+        shelf.install(show().executable)
