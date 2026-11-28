@@ -43,6 +43,8 @@ def _refresh_style(widget):
 
 
 class Panel(Palette):
+    _worker_signaled = C.Signal()
+
     def __init__(self, parent):
         exe = cmds.optionVar(q=EXE_PREF) if cmds.optionVar(exists=EXE_PREF) else ""
         if not Path(exe).is_file():
@@ -58,7 +60,10 @@ class Panel(Palette):
         self.closed = False
         self.messages = []
         self.callbacks = []
+        self._dirty_callbacks = []
+        self._job_dirtied = False
         self.selection = {}
+        self._worker_signaled.connect(self._on_worker_signal, C.Qt.QueuedConnection)
         self.clock = C.QTimer(self)
         self.clock.timeout.connect(self.poll)
         self.result_events = C.QFileSystemWatcher(self)
@@ -78,6 +83,30 @@ class Panel(Palette):
         self.refresh_selection()
         self.update_state()
 
+    def _on_worker_signal(self):
+        if not self.closed and self.session is not None and (self.active or self.connecting):
+            self.poll()
+
+    def _watch_targets(self, targets):
+        self._unwatch_targets()
+        self._job_dirtied = False
+        def _mark_dirty(*_):
+            self._job_dirtied = True
+        for t in targets:
+            try:
+                node = t.mesh.dag.node()
+                self._dirty_callbacks.append(om.MNodeMessage.addNodeDirtyCallback(node, _mark_dirty))
+            except RuntimeError:
+                self._job_dirtied = True
+
+    def _unwatch_targets(self):
+        for cb in self._dirty_callbacks:
+            try:
+                om.MMessage.removeCallback(cb)
+            except RuntimeError:
+                pass
+        self._dirty_callbacks.clear()
+
     def schedule_selection(self, *_):
         if not self.closed and not self.selection_timer.isActive():
             self.selection_timer.start(35)
@@ -85,22 +114,22 @@ class Panel(Palette):
     def remember_selection(self, *_):
         if self.closed:
             return
-        active = om.MGlobal.getActiveSelectionList()
-        if self.seam_preview and self.seam_preview[1] != active.getSelectionStrings():
+        if self.seam_preview and self.seam_preview[1] != om.MGlobal.getActiveSelectionList().getSelectionStrings():
             self.seam_preview = None
-        try:
-            retained = self.first_marker and active.hasItem(self.first_marker)
-        except (TypeError, RuntimeError):
-            retained = False
-        if not retained:
-            selection = scope.leading_face(with_marker=True)
-            self.first_component, self.first_marker = selection or (None, None)
         self.schedule_selection()
 
     def refresh_selection(self):
         if self.closed:
             return
         try:
+            active = om.MGlobal.getActiveSelectionList()
+            try:
+                retained = self.first_marker and active.hasItem(self.first_marker)
+            except (TypeError, RuntimeError):
+                retained = False
+            if not retained:
+                selection = scope.leading_face(with_marker=True)
+                self.first_component, self.first_marker = selection or (None, None)
             self.selection = scope.selection_items(with_ids=False)
             names = list(self.selection)
             if names:
@@ -184,8 +213,13 @@ class Panel(Palette):
         self.cancel_button.setToolTip("取消这次计算" if busy else "停止后台预热")
         connected = self.session is not None and not self.connecting
         self.link_button.setText("◌  预热中" if self.connecting else "●  已连接" if connected else "○  连接")
-        self.link_button.setToolTip("正在后台预热 RizomUV" if self.connecting else
-                                    "断开与本机 RizomUV 的连接" if connected else "连接并预热本机 RizomUV")
+        if connected:
+            mode_tip = ("双向高速管道" if self.session.fast_reply else
+                        "高速管道" if self.session.fast else "兼容文件模式")
+            link_tip = "断开与本机 RizomUV 的连接（%s）" % mode_tip
+        else:
+            link_tip = "正在后台预热 RizomUV" if self.connecting else "连接并预热本机 RizomUV"
+        self.link_button.setToolTip(link_tip)
         if self.link_button.property("connected") != connected:
             self.link_button.setProperty("connected", connected)
             _refresh_style(self.link_button)
@@ -214,7 +248,7 @@ class Panel(Palette):
             self.status(str(exc), error=True)
 
     def _connect(self):
-        self.session = link.Link(self.executable)
+        self.session = link.Link(self.executable, on_signal=self._worker_signaled.emit)
         self.result_events.addPath(str(self.session.directory))
         self.connecting = True
         self.started = time.monotonic()
@@ -231,6 +265,7 @@ class Panel(Palette):
         self.update_state()
 
     def _disconnect(self):
+        self._unwatch_targets()
         session, self.session = self.session, None
         self.connecting = False
         self.clock.stop()
@@ -283,6 +318,14 @@ class Panel(Palette):
             if mode in ("topo_select","seam_select"):
                 self.selection_at_submit = om.MGlobal.getActiveSelectionList().getSelectionStrings()
             self.active = (mode, targets, request, macro)
+            # Execute local-only operations immediately without waiting for RizomUV warm-up.
+            local = direct_transform.evaluate(targets, request)
+            if local is not None:
+                resp, data = local
+                self.complete(resp, data, local=True)
+                self.active = None
+                self.update_state()
+                return
             if self.session is not None and self.session.process.poll() is not None:
                 self._disconnect()
             if self.session is None:
@@ -292,20 +335,23 @@ class Panel(Palette):
             else:
                 self._submit()
         except Exception as exc:
+            self._unwatch_targets()
             self.active = None
             self.status(str(exc), error=True)
         self.update_state()
 
     def _submit(self):
         mode, targets, request, macro = self.active
-        coordinates = direct_transform.result(targets, request)
-        if coordinates is not None:
-            self.complete("uv", coordinates)
+        local = direct_transform.evaluate(targets, request)
+        if local is not None:
+            resp, data = local
+            self.complete(resp, data, local=True)
             self.active = None
             return
+        self._watch_targets(targets)
         self.session.run([t.mesh for t in targets], request, macro)
         self.started = time.monotonic()
-        self.clock.start(100 if self.result_events.directories() else 25)
+        self.clock.start(250 if self.session.fast_reply else 100 if self.result_events.directories() else 25)
         self.status("正在%s…" % ACTIONS[mode][0], record=False)
 
     def result_changed(self, directory):
@@ -336,9 +382,12 @@ class Panel(Palette):
                 else:
                     self.status("已连接本机 RizomUV")
             elif self.active:
-                self.complete(response)
+                dirtied = self._job_dirtied
+                self._unwatch_targets()
+                self.complete(response, verify_geometry=dirtied)
                 self.active = None
         except Exception as exc:
+            self._unwatch_targets()
             self.active = None
             if self.connecting or (self.session and self.session.process.poll() is not None):
                 self._disconnect()
@@ -347,7 +396,7 @@ class Panel(Palette):
             self.clock.start(950)
         self.update_state()
 
-    def complete(self, response, result=None):
+    def complete(self, response, result=None, local=False, verify_geometry=True):
         mode, targets, request, _ = self.active
         name = ACTIONS[mode][0]
         if mode == "seam_select":
@@ -387,12 +436,13 @@ class Panel(Palette):
             if kind not in ("matched","groups") or not sep:
                 raise RuntimeError("TopoCopy 返回的匹配数据无效。")
             groups = [list(map(int, group.split(","))) for group in payload.split(";") if group]
-            scope.verify(targets)
+            scope.verify(targets, geometry=verify_geometry)
             if mode=="topo_group":
                 metadata = scope.group_edits(targets,groups)
             response = "uv"
         if mode == "sample":
-            scope.verify(targets)
+            if not local:
+                scope.verify(targets, geometry=verify_geometry)
             value = float(response)
             self.density_box.setValue(value)
             self.status("已拾取  %.3f px/cm" % value)
@@ -400,7 +450,7 @@ class Panel(Palette):
         if mode in scope.MARKS:
             if response != "marks":
                 raise RuntimeError("未收到 RizomUV 的约束结果。")
-            changed = scope.store(targets, mode)
+            changed = scope.store(targets, mode, verify_geometry=not local and verify_geometry)
             if changed and mode in ("edge_h", "edge_v", "edge_a", "edge_clear"):
                 uv_marks.invalidate()
             total = sum(len(scope.mark_change(t, mode)["pins" if mode in ("pin","unpin","unpin_all") else "edges"])
@@ -410,11 +460,16 @@ class Panel(Palette):
             if response != "uv":
                 raise RuntimeError("未收到 RizomUV 的坐标结果。")
             meshes = [t.mesh for t in targets]
-            if result is None:
-                result = scope.compose(targets, engine.read_result(self.session.directory / "result.obj", meshes), mode)
+            need_verify = not local and verify_geometry
+            from_rizom = result is None
+            if from_rizom:
+                raw = self.session.read_result(meshes)
+                result = scope.compose(targets, raw, mode)
             scope.verify(targets, geometry=False)
             preserve = (lambda: scope.preserve_marks(targets,result,keep_outside=mode in ("seam_unfold","seam_pack"))) if mode in scope.TOPOLOGY_OPS else None
-            kinds = host.apply(meshes, result, after_write=preserve, metadata=metadata)
+            kinds = host.apply(meshes, result, after_write=preserve, metadata=metadata, verify_unchanged=need_verify)
+            if from_rizom and self.session is not None:
+                self.session.commit_result(result, meshes)
             changed = bool(metadata) or any(kind != "same" for kind in kinds)
             if groups:
                 count, unit = sum(map(len,groups)), "个匹配壳"

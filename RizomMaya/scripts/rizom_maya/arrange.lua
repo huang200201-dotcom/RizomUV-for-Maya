@@ -56,7 +56,8 @@ local function component_source(q, prim, refs, select_ids, mapped)
             end
         end
     else
-        local faces = corner_faces(q.sizes)
+        local sizes = ZomGet("Lib.Mesh.PolygonSizes")
+        local faces = corner_faces(sizes)
         for _, corner in ipairs(q.corners) do
             if source[face_map[faces[corner+1]+1]] then ids[#ids+1]=corner end
         end
@@ -68,12 +69,13 @@ end
 local function matching_faces(q, groups, refs, task, select_ids)
     -- 2022.1 exports the vertex selection. Propagate source vertex IDs as bit masks
     -- through the native bijection to recover exact faces, including adjacent selections.
+    local sizes = ZomGet("Lib.Mesh.PolygonSizes")
     local polys, offsets, offset = ZomGet("Lib.Mesh.PolygonVertIDs"), {}, 0
-    for f,n in ipairs(q.sizes) do offsets[f-1]=offset; offset=offset+n end
+    for f,n in ipairs(sizes) do offsets[f-1]=offset; offset=offset+n end
     local selected, sources, result = as_set(q.polys), as_set(refs), {}
     local function vertices(f)
         local ids={}
-        for k=1,q.sizes[f+1] do ids[k]=polys[offsets[f]+k] end
+        for k=1,sizes[f+1] do ids[k]=polys[offsets[f]+k] end
         return ids
     end
     for _, members in ipairs(groups) do

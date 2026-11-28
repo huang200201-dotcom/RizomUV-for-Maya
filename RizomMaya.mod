@@ -1,1 +1,1 @@
-+ RizomMaya 1.3.5 ./RizomMaya
++ RizomMaya 1.3.6 ./RizomMaya

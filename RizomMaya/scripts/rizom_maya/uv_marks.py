@@ -200,6 +200,7 @@ class _Service:
         except RuntimeError:
             pass  # Maya can already have removed a callback on a deleted node.
         self.cache.pop(shape, None)
+        mark_display.clear_cache(shape)
 
     def scene_change(self,*_):
         for shape in list(self.nodes):
@@ -208,13 +209,14 @@ class _Service:
 
     def invalidate(self,*_):
         self.cache.clear()
+        mark_display.clear_cache()
         self.scan_after = 0
         for view in self.views.values():
             view.shapes = None
         if self.timer.isActive() and self.timer.interval()>40:
             self.timer.start(40)
 
-    def _lines(self, shape, faces):
+    def _lines(self, shape, faces, coords_only=False):
         if shape in self.nodes and not self.nodes[shape][0].isValid():
             self._forget(shape)
         if shape not in self.nodes:
@@ -224,7 +226,7 @@ class _Service:
             self.nodes[shape] = (om.MObjectHandle(node), om.MNodeMessage.addNodeDirtyCallback(node, dirty))
         cached = self.cache.setdefault(shape, {})
         if faces not in cached:
-            cached[faces] = edge_segments(shape, faces)
+            cached[faces] = edge_segments(shape, faces, coords_only=coords_only)
         return cached[faces]
 
     def tick(self):
@@ -276,7 +278,7 @@ class _Service:
             if view.shapes != shapes or any(shape in dirty or shape not in self.cache for shape,_ in shapes):
                 groups = {}
                 for shape,faces in shapes:
-                    for kind, lines in self._lines(shape, faces).items():
+                    for kind, lines in self._lines(shape, faces, coords_only=shape in dirty).items():
                         groups.setdefault(kind, []).extend(lines)
                 layer.lines = groups
                 view.shapes = shapes

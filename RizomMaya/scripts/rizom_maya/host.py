@@ -29,39 +29,59 @@ class Snapshot:
     handle: object
     dag: object
     uv_set: str
-    points: list
+    _points: object
     faces: list
     uv: list
     uv_faces: list
 
+    @property
+    def points(self):
+        pts = self._points
+        if pts is None:
+            mesh = om.MFnMesh(self.dag)
+            raw_pts = mesh.getPoints(om.MSpace.kWorld)
+            if not raw_pts:
+                raise ValueError("选中的网格没有面。")
+            pts = [(p.x, p.y, p.z) for p in raw_pts]
+            isfinite = math.isfinite
+            if not all(isfinite(x) and isfinite(y) and isfinite(z) for x, y, z in pts):
+                raise ValueError("几何中存在非有限坐标。")
+            self._points = pts
+        return pts
+
     @classmethod
-    def read(cls, dag):
+    def read(cls, dag, read_points=False):
         mesh = om.MFnMesh(dag)
         uv_set = mesh.currentUVSetName()
         if mesh.isUVSetPerInstance(uv_set):
             raise ValueError("当前 UV 集按实例独立。请先选择共享的 UV 集。")
-        points = [(p.x,p.y,p.z) for p in mesh.getPoints(om.MSpace.kWorld)]
-        if not points or not mesh.numPolygons:
+        if not mesh.numVertices or not mesh.numPolygons:
             raise ValueError("选中的网格没有面。")
-        if not all(math.isfinite(x) for p in points for x in p):
-            raise ValueError("几何中存在非有限坐标。")
+        isfinite = math.isfinite
+        points = None
+        if read_points:
+            raw_pts = mesh.getPoints(om.MSpace.kWorld)
+            points = [(p.x, p.y, p.z) for p in raw_pts]
+            if not all(isfinite(x) and isfinite(y) and isfinite(z) for x, y, z in points):
+                raise ValueError("几何中存在非有限坐标。")
         counts, ids = mesh.getVertices()
         faces = _rows(counts, list(ids))
         u, v = mesh.getUVs(uv_set)
-        uv = list(zip(u,v))
+        if not (all(map(isfinite, u)) and all(map(isfinite, v))):
+            raise ValueError("选中的 UV 集有非有限坐标。")
+        uv = list(zip(u, v))
         uv_counts, uv_ids = mesh.getAssignedUVs(uv_set)
-        uv_faces = _rows(uv_counts,list(uv_ids))
+        uv_faces = _rows(uv_counts, list(uv_ids))
         if len(uv_faces) != len(faces):
             raise ValueError("当前 UV 集的面数据无效。")
-        if any(not (math.isfinite(a) and math.isfinite(b)) for a,b in uv):
-            raise ValueError("选中的 UV 集有非有限坐标。")
         return cls(om.MObjectHandle(dag.node()), dag, uv_set, points, faces, uv, uv_faces)
 
     def verify(self):
         if not self.handle.isValid() or not self.handle.isAlive() or not self.dag.isValid():
             raise ValueError("计算期间原模型已移除。")
-        current = Snapshot.read(self.dag)
-        if (current.uv_set != self.uv_set or current.faces != self.faces or current.points != self.points
+        current = Snapshot.read(self.dag, read_points=self._points is not None)
+        if (current.uv_set != self.uv_set or current.faces != self.faces
+                or (self._points is not None and current._points != self._points)
                 or current.uv != self.uv or current.uv_faces != self.uv_faces):
             raise ValueError("计算期间模型、变换或当前 UV 集已改变。请对最新状态重新执行。")
 
@@ -132,10 +152,17 @@ def _source_data(snap, coords, face_uvs):
     return data
 
 
-def _verify_written(snap, expected_uvs, expected_faces):
+def _verify_written(snap, expected_uvs, expected_faces, topology_changed=True):
     fn = om.MFnMesh(snap.dag)
-    counts, ids = fn.getAssignedUVs(snap.uv_set)
     u, v = fn.getUVs(snap.uv_set)
+    isclose = math.isclose
+    if not topology_changed and len(u) == len(expected_uvs):
+        for (x, y), au, av in zip(expected_uvs, u, v):
+            if not (isclose(x, au, rel_tol=2e-6, abs_tol=2e-6) and
+                    isclose(y, av, rel_tol=2e-6, abs_tol=2e-6)):
+                raise ValueError("Maya 写回后的 UV 坐标不一致。")
+        return
+    counts, ids = fn.getAssignedUVs(snap.uv_set)
     if list(counts) != [len(f) for f in expected_faces]:
         raise ValueError("Maya 写回后的面角数量不一致。")
     # UV IDs can be renumbered. Check a bijection too, so equal coordinates
@@ -143,17 +170,17 @@ def _verify_written(snap, expected_uvs, expected_faces):
     expected = list(chain.from_iterable(expected_faces))
     actual = list(ids)
     if expected == actual:
-        pairs = ((i,i) for i in set(expected))
+        pairs = ((i, i) for i in set(expected))
     else:
-        forward = dict(zip(expected,actual))
+        forward = dict(zip(expected, actual))
         if (len(set(forward.values())) != len(forward) or
-                any(forward[a] != b for a,b in zip(expected,actual))):
+                any(forward[a] != b for a, b in zip(expected, actual))):
             raise ValueError("Maya 写回后的接缝不一致。")
         pairs = forward.items()
-    for a,b in pairs:
-        x,y = expected_uvs[a]
-        if not (math.isclose(x,u[b],rel_tol=2e-6,abs_tol=2e-6) and
-                math.isclose(y,v[b],rel_tol=2e-6,abs_tol=2e-6)):
+    for a, b in pairs:
+        x, y = expected_uvs[a]
+        if not (isclose(x, u[b], rel_tol=2e-6, abs_tol=2e-6) and
+                isclose(y, v[b], rel_tol=2e-6, abs_tol=2e-6)):
             raise ValueError("Maya 写回后的 UV 坐标不一致。")
 
 
@@ -230,9 +257,36 @@ def _editable_offsets(node, shape, uv_set):
     return tuple(offsets)
 
 
+def _tweak_deltas(node, shape, uv_set, before_uv, after_uv):
+    """Build (MPlug, new_float) updates for polyTweakUV when UV topology is unchanged."""
+    plug = node + ".uvTweak"
+    if (cmds.getAttr(node + ".nodeState") != 0 or cmds.lockNode(node, query=True, lock=True)[0]
+            or cmds.listConnections(plug, source=True, destination=False)
+            or len(cmds.connectionInfo(node + ".output", destinationFromSource=True)) != 1
+            or len(cmds.listConnections(plug, source=False, destination=True, plugs=True) or []) != 1
+            or not cmds.isConnected(plug + "[0]", _tweak_location(shape, uv_set))):
+        return None
+    tweaks = om.MSelectionList().add(plug).getPlug(0)
+    updates = []
+    for index, ((u0, v0), (u1, v1)) in enumerate(zip(before_uv, after_uv)):
+        du, dv = u1 - u0, v1 - v0
+        if abs(du) <= 6e-8 and abs(dv) <= 6e-8:
+            continue
+        pair = tweaks.elementByLogicalIndex(index)
+        pu, pv = pair.child(0), pair.child(1)
+        if pu.isFreeToChange() != om.MPlug.kFreeToChange or pv.isFreeToChange() != om.MPlug.kFreeToChange:
+            return None
+        if abs(du) > 6e-8:
+            updates.append((pu, pu.asFloat() + du))
+        if abs(dv) > 6e-8:
+            updates.append((pv, pv.asFloat() + dv))
+    return tuple(updates)
+
+
 def _writable_output(snap, coords, faces):
     shape = snap.dag.fullPathName()
-    if (faces == snap.uv_faces and len(coords) == len(snap.uv) and
+    same_topo = faces == snap.uv_faces and len(coords) == len(snap.uv)
+    if (same_topo and
             all(abs(x-u) <= 6e-8 and abs(y-v) <= 6e-8 for (x,y),(u,v) in zip(coords,snap.uv))):
         return _Output("repair" if _needs_edit_layer(shape, snap.uv_set) else "same")
     plug = cmds.connectionInfo(shape+".inMesh",sourceFromDestination=True)
@@ -242,6 +296,10 @@ def _writable_output(snap, coords, faces):
     edit_layer, offsets = None, ()
     if cmds.nodeType(node) == "polyTweakUV" and _owned(node, _edit_attr) and cmds.getAttr(node+".uvSetName") == snap.uv_set:
         edit_layer = node
+        if same_topo:
+            deltas = _tweak_deltas(node, shape, snap.uv_set, snap.uv, coords)
+            if deltas is not None:
+                return _Output("tweak", None, edit_layer, deltas)
         offsets = _editable_offsets(node, shape, snap.uv_set)
         if offsets is None:
             return _Output("new")
@@ -292,7 +350,11 @@ class WriteCommand(om.MPxCommand):
             raise RuntimeError("请通过 RizomUV 工具面板执行此命令。")
         snap, coords, faces, output, data = _pending_write
         self.modifier = None
-        if output.writer:
+        if output.kind == "tweak":
+            self.modifier = om.MDGModifier()
+            for plug, value in output.offsets:
+                self.modifier.newPlugValueFloat(plug, value)
+        elif output.writer:
             sel = om.MSelectionList()
             sel.add(output.writer+".source[0]")
             self.modifier = om.MDGModifier()
@@ -340,12 +402,17 @@ class WriteCommand(om.MPxCommand):
             self._write(self.before)
 
 
-def apply(meshes, results, after_write=None, metadata=()):
+def apply(meshes, results, after_write=None, metadata=(), verify_unchanged=True, verify_written=True):
     global _pending_write
     if len(meshes) != len(results):
         raise ValueError("返回的网格数量不一致。")
-    for snap in meshes:
-        snap.verify()
+    if verify_unchanged:
+        for snap in meshes:
+            snap.verify()
+    else:
+        for snap in meshes:
+            if not snap.handle.isValid() or not snap.handle.isAlive() or not snap.dag.isValid():
+                raise ValueError("计算期间原模型已移除。")
     plugin_loaded = cmds.pluginInfo("rizomMayaPlugin",q=True,loaded=True)
     outputs = [_writable_output(snap,*uv) if plugin_loaded else _Output("new") for snap,uv in zip(meshes,results)]
     if not metadata and all(out.kind == "same" for out in outputs):
@@ -364,7 +431,7 @@ def apply(meshes, results, after_write=None, metadata=()):
             if out.kind == "same":
                 continue
             shape = snap.dag.fullPathName()
-            if out.kind in ("direct", "reuse"):
+            if out.kind in ("direct", "reuse", "tweak"):
                 _pending_write = (snap,coords,faces,out,source)
                 try:
                     cmds.rizomUVWrite()
@@ -384,12 +451,15 @@ def apply(meshes, results, after_write=None, metadata=()):
                 selection_plug = om.MSelectionList()
                 selection_plug.add(node+".source[0]")
                 selection_plug.getPlug(0).setMObject(source)
-            if out.kind != "direct" and out.edit_layer is None:
+            if out.kind not in ("direct", "tweak") and out.edit_layer is None:
                 edit = cmds.createNode("polyTweakUV", name="rizomUVEdit#", skipSelect=True)
                 created = True
                 _connect_edit_layer(edit, shape, snap.uv_set)
-        for snap,uv in zip(meshes,results):
-            _verify_written(snap,*uv)
+        if verify_written:
+            for snap, uv, out in zip(meshes, results, outputs):
+                if out.kind != "same":
+                    topo_changed = out.kind in ("new", "reuse") or uv[1] != snap.uv_faces
+                    _verify_written(snap, *uv, topology_changed=topo_changed)
         if after_write is not None:
             after_write()
         for node, attr, value in metadata:
@@ -402,7 +472,7 @@ def apply(meshes, results, after_write=None, metadata=()):
                     if out.kind in ("new","reuse") or faces != snap.uv_faces}
         if affected:
             _restore_uv_selection(om.MSelectionList(selection_before), affected)
-        else:
+        elif any(out.kind != "tweak" for out in outputs):
             om.MGlobal.setActiveSelectionList(selection_before)
         written = True
     except BaseException:

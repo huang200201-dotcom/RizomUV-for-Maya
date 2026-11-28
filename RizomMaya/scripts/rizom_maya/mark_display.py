@@ -11,6 +11,18 @@ from . import host, scope
 EDGE_COLORS = {"EdgeH": "#36D9F5", "EdgeV": "#FF994D", "EdgeA": "#CF8AFF"}
 ISOLATE_SET = "textureEditorIsolateSelectSet"
 
+# Cache validated edge UV-index pairs per (shape, visible_faces) so interactive UV dragging
+# only re-reads UV coordinates instead of recomputing full-mesh SHA-256 topology signatures.
+_topo_cache = {}
+
+
+def clear_cache(shape_name=None):
+    if shape_name is None:
+        _topo_cache.clear()
+    else:
+        for key in [k for k in _topo_cache if k[0] == shape_name]:
+            _topo_cache.pop(key, None)
+
 
 def isolated_faces(shape_name=None):
     """Read Maya's UV isolation set. None denotes an explicit whole-object member."""
@@ -50,22 +62,56 @@ def isolated_faces(shape_name=None):
     return {name: None if faces is None else frozenset(faces) for name, faces in result.items()}
 
 
-def edge_segments(shape_name, visible_faces=None):
-    """Return UV lines by constraint type. Rebuild on mesh changes, not viewport paints."""
+def _pairs_to_lines(pairs_by_kind, us, vs):
+    isfinite = math.isfinite
+    n_uv = len(us)
+    result = {}
+    for kind, pairs in pairs_by_kind.items():
+        lines = []
+        for a, b in pairs:
+            if a < n_uv and b < n_uv:
+                ua, va, ub, vb = us[a], vs[a], us[b], vs[b]
+                if isfinite(ua) and isfinite(va) and isfinite(ub) and isfinite(vb):
+                    lines.append((ua, va, ub, vb))
+        if lines:
+            result[kind] = tuple(lines)
+    return result
+
+
+def edge_segments(shape_name, visible_faces=None, coords_only=False):
+    """Return UV lines by constraint type. Rebuild topology only when needed."""
     try:
         if visible_faces is not None and not visible_faces:
             return {}
         dag = host._mesh_path(shape_name) if isinstance(shape_name, str) else shape_name
+        name = shape_name if isinstance(shape_name, str) else dag.fullPathName()
         mesh = om.MFnMesh(dag)
         if mesh.isIntermediateObject or not mesh.hasAttribute(scope.ATTR):
+            clear_cache(name)
             return {}
         uv_set = mesh.currentUVSetName()
         if mesh.isUVSetPerInstance(uv_set):
             return {}
         raw = mesh.findPlug(scope.ATTR, False).asString()
-        entry = json.loads(raw).get(uv_set, {}) if raw else {}
+        if not raw:
+            clear_cache(name)
+            return {}
+        cache_key = (name, visible_faces)
+        num_polys = mesh.numPolygons
+        num_uvs = mesh.numUVs(uv_set)
+        if coords_only:
+            cached = _topo_cache.get(cache_key)
+            if cached is not None and cached[:4] == (uv_set, raw, num_polys, num_uvs):
+                pairs_by_kind = cached[4]
+                if not pairs_by_kind:
+                    return {}
+                us, vs = mesh.getUVs(uv_set)
+                return _pairs_to_lines(pairs_by_kind, us, vs)
+
+        entry = json.loads(raw).get(uv_set, {})
         edges = entry.get("marks", {}).get("edges", {})
         if not isinstance(edges, dict) or not edges:
+            _topo_cache[cache_key] = (uv_set, raw, num_polys, num_uvs, {})
             return {}
 
         counts, vertices = mesh.getVertices()
@@ -73,6 +119,7 @@ def edge_segments(shape_name, visible_faces=None):
         uv_counts, ids = mesh.getAssignedUVs(uv_set)
         uv_faces = host._rows(uv_counts, list(ids))
         if entry.get("topology") != scope._signature(faces, uv_faces):
+            _topo_cache[cache_key] = (uv_set, raw, num_polys, num_uvs, {})
             return {}
 
         visible_edges = None
@@ -84,8 +131,8 @@ def edge_segments(shape_name, visible_faces=None):
                 if 0 <= face < len(uv_faces):
                     row = uv_faces[face]
                     visible_edges.update((min(a, b), max(a, b)) for a, b in zip(row, row[1:] + row[:1]))
-        us, vs = mesh.getUVs(uv_set)
-        result = {}
+
+        pairs_by_kind = {}
         for key, kind in edges.items():
             if not isinstance(kind, str) or kind not in EDGE_COLORS:
                 continue
@@ -99,10 +146,13 @@ def edge_segments(shape_name, visible_faces=None):
             a, b = row[corner], row[(corner + 1) % len(row)]
             if visible_edges is not None and (min(a, b), max(a, b)) not in visible_edges:
                 continue
-            line = (us[a], vs[a], us[b], vs[b])
-            if all(map(math.isfinite, line)):
-                result.setdefault(kind, []).append(line)
-        return {kind: tuple(lines) for kind, lines in result.items()}
+            pairs_by_kind.setdefault(kind, []).append((a, b))
+        frozen = {kind: tuple(pairs) for kind, pairs in pairs_by_kind.items()}
+        _topo_cache[cache_key] = (uv_set, raw, num_polys, num_uvs, frozen)
+        if not frozen:
+            return {}
+        us, vs = mesh.getUVs(uv_set)
+        return _pairs_to_lines(frozen, us, vs)
     except (RuntimeError, ValueError, TypeError, IndexError, AttributeError):
         # A deleted shape, invalid legacy metadata or incomplete evaluation should
         # only suppress this mesh's display; scene data is never modified here.

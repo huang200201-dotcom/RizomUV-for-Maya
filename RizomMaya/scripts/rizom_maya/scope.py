@@ -71,6 +71,7 @@ class Target:
     marks: dict
     primitive: str
     complete_shells: bool
+    shell_ids: object = None
 
 
 def _target(mesh, kinds, mode, scope):
@@ -146,18 +147,32 @@ def _target(mesh, kinds, mode, scope):
         raise ValueError("请选连续四边面，或选择全由四边面组成的 UV 壳。")
     if mode in EDGE_OPS | LINE_OPS:
         # Resolve both face sides of a shared UV edge to one stable representative.
+        wanted = set()
+        for f, k in edge_refs:
+            row = mesh.uv_faces[f]
+            a, b = row[k], row[(k + 1) % len(row)]
+            wanted.add((a, b) if a < b else (b, a))
         first = {}
-        for f,row in enumerate(mesh.uv_faces):
-            for k,u in enumerate(row):
-                first.setdefault(tuple(sorted((u,row[(k+1)%len(row)]))),(f,k))
-        edge_refs = {first[tuple(sorted((mesh.uv_faces[f][k],mesh.uv_faces[f][(k+1)%len(mesh.uv_faces[f])])))]
-                     for f,k in edge_refs}
+        for f, row in enumerate(mesh.uv_faces):
+            if not row:
+                continue
+            m = len(row)
+            for k in range(m):
+                a, b = row[k], row[(k + 1) % m]
+                pair = (a, b) if a < b else (b, a)
+                if pair in wanted and pair not in first:
+                    first[pair] = (f, k)
+                    if len(first) == len(wanted):
+                        break
+            if len(first) == len(wanted):
+                break
+        edge_refs = set(first.values())
     saved, metadata, sig, marks = _marks(mesh, mode in MARKS or mode == "topo_group")
     primitive = "Island" if expand or obj else "Polygon" if faces and len(kinds)==1 else "Edge" if edges and len(kinds)==1 else "Vertex"
     return Target(mesh, selected, [refs[u] for u in sorted(selected)], sorted(set(edge_refs)),
                   selected_faces, sorted(shell_seeds.values()), len(selected) == len(refs), obj,
                   "、".join(k + (str(len(v)) if k != "模型" else "") for k,v in kinds.items()),
-                  saved, metadata, sig, marks, primitive, selected == shell_uvs)
+                  saved, metadata, sig, marks, primitive, selected == shell_uvs, shells)
 
 
 def selection_items(with_ids=True):
@@ -224,13 +239,22 @@ def leading_face(with_marker=False):
             it.setIndex(first)
             face = it.getConnectedFaces()[0]
         elif kind == om.MFn.kMeshMapComponent:
-            counts, uv_ids = fn.getAssignedUVs(fn.currentUVSetName())
-            corner = list(uv_ids).index(first)
-            total = 0
-            for face, size in enumerate(counts):
-                total += size
-                if corner < total:
+            it = om.MItMeshPolygon(dag)
+            uv_set = fn.currentUVSetName()
+            face = None
+            while not it.isDone():
+                try:
+                    for k in range(it.polygonVertexCount()):
+                        if it.getUVIndex(k, uv_set) == first:
+                            face = it.index()
+                            break
+                except RuntimeError:
+                    pass
+                if face is not None:
                     break
+                it.next()
+            if face is None:
+                return None
         else:
             return None
         anchor = (fn.uuid().asString(), fn.currentUVSetName(), face)
@@ -244,6 +268,14 @@ def leading_face(with_marker=False):
         return None
 
 
+def _shells(target):
+    ids = target.shell_ids
+    if ids is None:
+        ids = list(om.MFnMesh(target.mesh.dag).getUvShellsIds(target.mesh.uv_set)[1])
+        target.shell_ids = ids
+    return ids
+
+
 def _source_face(targets, anchor):
     base = 0
     for t in targets:
@@ -251,7 +283,7 @@ def _source_face(targets, anchor):
         if anchor and anchor[:2] == (fn.uuid().asString(), t.mesh.uv_set):
             face = anchor[2]
             if 0 <= face < len(t.mesh.uv_faces):
-                _, ids = fn.getUvShellsIds(t.mesh.uv_set)
+                ids = _shells(t)
                 if t.mesh.uv_faces[face] and ids[t.mesh.uv_faces[face][0]] in {
                         ids[t.mesh.uv_faces[f][0]] for f in t.shell_seeds}:
                     return base + face
@@ -270,7 +302,7 @@ def _include_group_members(targets):
         stored = stack_groups(t)
         if not stored:
             continue
-        ids = om.MFnMesh(t.mesh.dag).getUvShellsIds(t.mesh.uv_set)[1]
+        ids = _shells(t)
         shell_group = {ids[t.mesh.uv_faces[f][0]]:token for token,faces in stored.items() for f in faces}
         touched.update(shell_group[ids[t.mesh.uv_faces[f][0]]] for f in t.shell_seeds
                        if ids[t.mesh.uv_faces[f][0]] in shell_group)
@@ -289,7 +321,7 @@ def group_edits(targets, groups):
     """Persistent stack IDs span shapes. A group is anchored to one face of each island."""
     previous, base = {}, 0
     for t in targets:
-        ids = om.MFnMesh(t.mesh.dag).getUvShellsIds(t.mesh.uv_set)[1]
+        ids = _shells(t)
         tokens = {ids[t.mesh.uv_faces[f][0]]:token for token,faces in stack_groups(t).items() for f in faces}
         for f,row in enumerate(t.mesh.uv_faces):
             if row and ids[row[0]] in tokens:
@@ -306,7 +338,7 @@ def group_edits(targets, groups):
     edits, base = [], 0
     for t in targets:
         old = stack_groups(t)
-        shell_ids = om.MFnMesh(t.mesh.dag).getUvShellsIds(t.mesh.uv_set)[1]
+        shell_ids = _shells(t)
         def shell(face):
             return shell_ids[t.mesh.uv_faces[face][0]]
         inserted = {f-base:token for f,token in by_face.items() if base <= f < base + len(t.mesh.faces)}
@@ -325,6 +357,16 @@ def group_edits(targets, groups):
     return edits
 
 
+def _edge_lookup(dag):
+    edge_map = {}
+    it = om.MItMeshEdge(dag)
+    while not it.isDone():
+        a, b = it.vertexId(0), it.vertexId(1)
+        edge_map[(a, b) if a < b else (b, a)] = it.index()
+        it.next()
+    return edge_map
+
+
 def apply_selection(targets, kind, ids):
     """Replace Maya's selection with native matches, using original face/corner addresses."""
     verify(targets)
@@ -335,7 +377,7 @@ def apply_selection(targets, kind, ids):
     for t in targets:
         path = t.mesh.dag.fullPathName()
         if kind == "islands":
-            shell_ids = om.MFnMesh(t.mesh.dag).getUvShellsIds(t.mesh.uv_set)[1]
+            shell_ids = _shells(t)
             shells = {shell_ids[row[0]] for f,row in enumerate(t.mesh.uv_faces) if base+f in identifiers}
             indices = {u for row in t.mesh.uv_faces for u in row if shell_ids[u] in shells}
             suffix, size = "map", len(t.mesh.faces)
@@ -344,15 +386,15 @@ def apply_selection(targets, kind, ids):
             indices = {i-base for i in identifiers if base <= i < base+size}
         elif kind == "edges":
             suffix, size = "e", len(t.mesh.faces)
-            fn, it = om.MFnMesh(t.mesh.dag), om.MItMeshPolygon(t.mesh.dag)
+            edge_map = _edge_lookup(t.mesh.dag)
             indices = set()
             for face, k in identifiers:
                 if base <= face < base+size:
-                    f = face-base
-                    vs = t.mesh.faces[f]
-                    pair = {vs[k], vs[(k+1)%len(vs)]}
-                    it.setIndex(f)
-                    indices.update(e for e in it.getEdges() if set(fn.getEdgeVertices(e)) == pair)
+                    vs = t.mesh.faces[face - base]
+                    a, b = vs[k], vs[(k+1) % len(vs)]
+                    edge_id = edge_map.get((a, b) if a < b else (b, a))
+                    if edge_id is not None:
+                        indices.add(edge_id)
         else:
             flat = [u for row in t.mesh.uv_faces for u in row]
             suffix, size = "map", len(flat)
@@ -400,14 +442,15 @@ def select_marks(kind):
             component = om.MFn.kMeshMapComponent
         else:
             indices = set()
-            fn = om.MFnMesh(t.mesh.dag)
-            poly = om.MItMeshPolygon(t.mesh.dag)
-            for key in t.marks["edges"]:
-                f, k = map(int, key.split(","))
-                verts = t.mesh.faces[f]
-                pair = {verts[k], verts[(k+1) % len(verts)]}
-                poly.setIndex(f)
-                indices.update(e for e in poly.getEdges() if set(fn.getEdgeVertices(e)) == pair)
+            if t.marks["edges"]:
+                edge_map = _edge_lookup(t.mesh.dag)
+                for key in t.marks["edges"]:
+                    f, k = map(int, key.split(","))
+                    verts = t.mesh.faces[f]
+                    a, b = verts[k], verts[(k+1) % len(verts)]
+                    edge_id = edge_map.get((a, b) if a < b else (b, a))
+                    if edge_id is not None:
+                        indices.add(edge_id)
             component = om.MFn.kMeshEdgeComponent
         if indices:
             comp_fn = om.MFnSingleIndexedComponent()
@@ -432,8 +475,11 @@ def verify(targets, geometry=True):
             raise ValueError("计算期间约束已经改变，请重新执行。")
 
 
-def store(targets, mode):
-    verify(targets)
+def store(targets, mode, verify_geometry=True):
+    if verify_geometry:
+        verify(targets)
+    else:
+        verify(targets, geometry=False)
     changes = [(t,mark_change(t,mode)) for t in targets]
     changes = [(t,m) for t,m in changes if t.marks != m]
     if not changes:
@@ -526,7 +572,7 @@ def request(targets, mode, settings, anchor=None):
         raise ValueError("局部排布使用一个图块。请把 UDIM 设为 1 × 1，或选择整个模型进行多图块排布。")
     if mode in ("pack", "mosaic", "sharp","seam_pack") and max(data["spacing"], data["margin"]) >= data["resolution"] / 2:
         raise ValueError("像素间距和边距需要小于贴图分辨率的一半。")
-    data.update(corners=[], edges=[], polys=[], shells=[], pins=[], constraints={}, groups={}, xyz=[], sizes=[])
+    data.update(corners=[], edges=[], polys=[], shells=[], pins=[], constraints={}, groups={})
     prims = {t.primitive for t in targets}
     data["primitive"] = next(iter(prims)) if len(prims) == 1 else "Vertex"
     if mode in autoseams.ACTIONS:
@@ -570,7 +616,7 @@ def request(targets, mode, settings, anchor=None):
     indexed = (mode in autoseams.ACTIONS or need_verts or need_shells or send_edges or send_polys or
                any(stack_groups(t) for t in targets) or
                any(t.marks["pins"] or t.marks["edges"] for t in targets))
-    fb = cb = vb = 0
+    fb = cb = 0
     for t in targets:
         if need_verts:
             data["corners"].extend(cb+i for i in t.corners)
@@ -588,12 +634,9 @@ def request(targets, mode, settings, anchor=None):
             f,k = map(int,pair.split(","))
             data["constraints"].setdefault(kind,[]).extend((fb+f,k))
         if indexed:
-            for row in t.mesh.faces:
-                data["sizes"].append(len(row))
-                data["xyz"].extend(x+vb for x in row)
-                cb += len(row)
+            cb += sum(len(row) for row in t.mesh.faces)
         fb += len(t.mesh.faces)
-        vb += len(t.mesh.points)
+    data["indexed"] = indexed
     if mode in ar.TOPO:
         first = _source_face(targets, anchor)
         if first is None:
