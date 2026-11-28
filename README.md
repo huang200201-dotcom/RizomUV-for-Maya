@@ -1,5 +1,7 @@
 # RizomUV for Maya 1.3.1
 
+[下载 RizomUV for Maya 1.3.1 安装包（ZIP）](https://github.com/huang200201-dotcom/RizomUV-for-Maya/blob/main/RizomUV-for-Maya-1.3.1.zip?raw=1)
+
 在 Maya 的视口或 UV 编辑器中选择模型、边、面、顶点或 UV，点击中文面板即可调用本机 RizomUV。第一次操作会自动连接，后续按钮共用同一个 RizomUV 进程。UV 结果写入各模型的当前 UV 集。
 
 ## 打开面板
