@@ -243,13 +243,13 @@ end
                 raise
             self.pending = None
             try:
-                path.unlink(missing_ok=True)
-            except PermissionError:
+                path.unlink()
+            except (FileNotFoundError, PermissionError):
                 pass  # Unique ticket, removed with the session directory at close.
             if not value.startswith("OK "):
                 self._state = None
                 self._active_job = None
-                raise RuntimeError(value.removeprefix("ERROR "))
+                raise RuntimeError(value[6:] if value.startswith("ERROR ") else value)
             result = value[3:]
             if self.serial == 1 and self.pipe is not None:
                 if result in ("ready-pipe", "ready-duplex"):

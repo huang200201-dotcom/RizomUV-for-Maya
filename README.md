@@ -1,6 +1,6 @@
-# RizomUV for Maya 1.3.8
+# RizomUV for Maya 1.3.9
 
-[下载 RizomUV for Maya 1.3.8 安装包（ZIP）](https://github.com/huang200201-dotcom/RizomUV-for-Maya/blob/main/RizomUV-for-Maya-1.3.8.zip?raw=1)
+[下载 RizomUV for Maya 1.3.9 安装包（ZIP）](https://github.com/huang200201-dotcom/RizomUV-for-Maya/blob/main/RizomUV-for-Maya-1.3.9.zip?raw=1)
 
 打开面板时，插件会在后台预热本机 RizomUV。预热期间也可以选中模型或组件、点击一次工具，连接就绪后会自动执行。后续操作共用这次连接，UV 结果写入各模型的当前 UV 集。
 
@@ -9,7 +9,7 @@
 ## 打开面板
 
 1. 将整个压缩包解压到固定文件夹。
-2. 在 Maya 顶部选中想放快捷按钮的工具架，例如 **Custom**，把解压目录里的 `Install_RizomMaya_1_3_8.py` 拖进视口。面板会打开，当前工具架也会自动添加 RizomUV 按钮。
+2. 在 Maya 顶部选中想放快捷按钮的工具架，例如 **Custom**，把解压目录里的 `Install_RizomMaya_1_3_9.py` 拖进视口。面板会打开，当前工具架也会自动添加 RizomUV 按钮。
 3. 下次点击工具架上的 **RizomUV 图标**即可打开面板。按钮使用本机 RizomUV 程序的图标，重复拖入会更新原来的按钮。尚未找到程序时，按钮显示 **RZ**，在面板右上角的 **设置** 指定 `rizomuv.exe` 后会换成原版图标。
 
 也可从 Maya 顶部的 **RizomUV → 打开 RizomUV 面板** 进入，或用 `Start-Maya2024.cmd` 启动 Maya 2024。拖动面板标题栏可停靠到 Maya 界面。右上角的 **UV 编辑器** 可以打开 Maya 自带的 UV 编辑器。
