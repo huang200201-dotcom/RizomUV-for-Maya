@@ -42,6 +42,19 @@ def _refresh_style(widget):
     widget.update()
 
 
+def _record_repeat(mode):
+    """Register the last executed RizomUV action with Maya's native G (RepeatLast) queue."""
+    if cmds.about(batch=True) or mode not in ACTIONS:
+        return
+    try:
+        cmds.repeatLast(
+            addCommand='python("from rizom_maya import panel; panel.repeat(\'%s\')")' % mode,
+            addCommandLabel="RizomUV: " + ACTIONS[mode][0],
+        )
+    except RuntimeError:
+        pass
+
+
 class Panel(Palette):
     _worker_signaled = C.Signal()
 
@@ -53,6 +66,7 @@ class Panel(Palette):
         self.executable = exe
         self.fixed_source = self.first_component = self.first_marker = None
         self._first_recorded_at = 0.0
+        self.last_macro = None
         self.seam_preview = None
         self.session = None
         self.connecting = False
@@ -169,6 +183,10 @@ class Panel(Palette):
         self.selection_label.setToolTip(info)
         self.selection_label.setText(self.selection_label.fontMetrics().elidedText(
             info, C.Qt.ElideMiddle, max(230, self.width() - 24)))
+        try:
+            self.set_group_chips(scope.list_groups_for_shapes(list(self.selection)) if self.selection else [])
+        except (RuntimeError, ValueError, TypeError):
+            self.set_group_chips([])
         self.update_state()
 
     def save_field(self, key, value):
@@ -195,7 +213,7 @@ class Panel(Palette):
             fn = om.MFnMesh(t.mesh.dag)
             self.fixed_source = (fn.uuid().asString(),t.mesh.uv_set,t.shell_seeds[0])
             self.source_button.setText("已取源 ×")
-            self.status("已记住源壳。把目标壳加到选区后执行 TopoCopy。")
+            self.status("已记住源壳。把目标壳加到选区后执行相似复制或堆叠。")
         except (ValueError, RuntimeError) as exc:
             self.status(str(exc),error=True)
 
@@ -263,6 +281,37 @@ class Panel(Palette):
         except (ValueError, RuntimeError) as exc:
             self.status(str(exc), error=True)
 
+    def select_group(self):
+        try:
+            count = scope.select_group_members()
+            self.status(("已选中 %d 个同组壳" % count) if count else "当前选中的壳不在任何分组中")
+            self.refresh_selection()
+        except (ValueError, RuntimeError) as exc:
+            self.status(str(exc), error=True)
+
+    def select_group_token(self, token, mode="replace", label=""):
+        try:
+            shapes = list(self.selection) if self.selection else None
+            count = scope.select_group_by_token(token, shapes=shapes, mode=mode)
+            if count:
+                uv_marks.invalidate()
+                verb = "已取消选中" if mode == "deselect" else "已选中分组"
+                name = (" " + label) if label else ""
+                self.status("%s%s   ·   %d 个壳" % (verb, name, count))
+            else:
+                self.status("未找到该分组的 UV 壳")
+            self.refresh_selection()
+        except (ValueError, RuntimeError) as exc:
+            self.status(str(exc), error=True)
+
+    def select_locked(self):
+        try:
+            count = scope.select_locked_shells()
+            self.status(("已选中 %d 个锁定壳" % count) if count else "当前 UV 集没有锁定的 UV 壳")
+            self.refresh_selection()
+        except (ValueError, RuntimeError) as exc:
+            self.status(str(exc), error=True)
+
     def _connect(self):
         self.session = link.Link(self.executable, on_signal=self._worker_signaled.emit)
         self.result_events.addPath(str(self.session.directory))
@@ -304,17 +353,32 @@ class Panel(Palette):
             self.status(str(exc), error=True)
         self.update_state()
 
-    def start(self, mode):
+    def keyPressEvent(self, event):
+        if (event.key() == C.Qt.Key_G and event.modifiers() == C.Qt.NoModifier
+                and not isinstance(W.QApplication.focusWidget(), (W.QAbstractSpinBox, W.QLineEdit, W.QPlainTextEdit))):
+            try:
+                mel.eval("RepeatLast")
+                event.accept()
+                return
+            except RuntimeError:
+                pass
+        super().keyPressEvent(event)
+
+    def start(self, mode, from_repeat=False):
         if self.active or self.closed:
             return
         try:
             mode = {"horizontal": "straight_h", "vertical": "straight_v"}.get(mode, mode)
             macro = None
             if mode == "macro":
-                files = cmds.fileDialog2(fileMode=1, fileFilter="RizomUV Lua (*.lua)", caption="选择自己的 RizomUV 宏")
-                if not files:
-                    return
-                macro = files[0]
+                if from_repeat and self.last_macro and Path(self.last_macro).is_file():
+                    macro = self.last_macro
+                else:
+                    files = cmds.fileDialog2(fileMode=1, fileFilter="RizomUV Lua (*.lua)", caption="选择自己的 RizomUV 宏")
+                    if not files:
+                        return
+                    macro = files[0]
+                    self.last_macro = macro
             targets = None
             if mode in autoseams.ACTIONS and self.seam_preview:
                 original, edges = self.seam_preview
@@ -343,6 +407,28 @@ class Panel(Palette):
             if mode in ("topo_select","seam_select"):
                 self.selection_at_submit = om.MGlobal.getActiveSelectionList().getSelectionStrings()
             self.active = (mode, targets, request, macro)
+            if mode in scope.GROUP_OPS:
+                edits, align_groups, summary, custom_label = scope.plan_group_op(
+                    targets, mode, self.fixed_source or self.first_component
+                )
+                if align_groups:
+                    stacked = direct_transform.stack_shells(targets, align_groups)
+                    kinds = host.apply([t.mesh for t in targets], stacked, metadata=edits, verify_unchanged=False)
+                    changed = bool(edits) or any(kind != "same" for kind in kinds)
+                else:
+                    changed = scope._write_group_metadata(edits)
+                if changed:
+                    uv_marks.invalidate()
+                unit = "个分组" if mode == "group_clear" else "个壳"
+                undo = "   ·   Ctrl+Z" if changed and cmds.undoInfo(q=True, state=True) else ""
+                suffix = ("   ·   %d %s" % (summary, unit)) if summary else ""
+                verb = (custom_label if custom_label else ACTIONS[mode][0] + "完成") if changed else (ACTIONS[mode][0] + " · 无变化")
+                self.status(verb + suffix + undo)
+                _record_repeat(mode)
+                self.active = None
+                self.schedule_selection()
+                self.update_state()
+                return
             # Execute local-only operations immediately without waiting for RizomUV warm-up.
             local = direct_transform.evaluate(targets, request)
             if local is not None:
@@ -437,6 +523,7 @@ class Panel(Palette):
             if count:
                 self.seam_preview = (targets, om.MGlobal.getActiveSelectionList().getSelectionStrings())
             self.status(("已选中 %d 条候选切缝边" % count) if count else "当前算法在所选范围内没有找到新的切缝边。")
+            _record_repeat(mode)
             self.schedule_selection()
             return
         groups = []
@@ -444,11 +531,12 @@ class Panel(Palette):
         if mode in ar.TOPO:
             if response == "nomatch":
                 self.status("没有找到符合当前拓扑、方向和相似度的其他壳。")
+                _record_repeat(mode)
                 return
             kind, sep, payload = response.partition("|")
             if mode == "topo_select":
                 if kind not in ("islands","corners","faces","edges") or not sep:
-                    raise RuntimeError("TopoCopy 返回的选区格式无效。")
+                    raise RuntimeError("相似拓扑工具返回的选区格式无效。")
                 if self.selection_at_submit != om.MGlobal.getActiveSelectionList().getSelectionStrings():
                     raise ValueError("计算期间 Maya 选区已改变，已保留当前选择。")
                 ids = [int(v) for v in payload.split(",") if v]
@@ -456,10 +544,11 @@ class Panel(Palette):
                     ids = list(zip(ids[::2],ids[1::2]))
                 count = scope.apply_selection(targets,kind,ids)
                 self.status("已选中 %d %s" % (count,dict(islands="个相似壳",corners="个 UV",faces="个面",edges="条边")[kind]))
+                _record_repeat(mode)
                 self.schedule_selection()
                 return
             if kind not in ("matched","groups") or not sep:
-                raise RuntimeError("TopoCopy 返回的匹配数据无效。")
+                raise RuntimeError("相似拓扑工具返回的匹配数据无效。")
             groups = [list(map(int, group.split(","))) for group in payload.split(";") if group]
             scope.verify(targets, geometry=verify_geometry)
             if mode=="topo_group":
@@ -471,12 +560,13 @@ class Panel(Palette):
             value = float(response)
             self.density_box.setValue(value)
             self.status("已拾取  %.3f px/cm" % value)
+            _record_repeat(mode)
             return
         if mode in scope.MARKS:
             if response != "marks":
                 raise RuntimeError("未收到 RizomUV 的约束结果。")
             changed = scope.store(targets, mode, verify_geometry=not local and verify_geometry)
-            if changed and mode in ("edge_h", "edge_v", "edge_a", "edge_clear"):
+            if changed:
                 uv_marks.invalidate()
             total = sum(len(scope.mark_change(t, mode)["pins" if mode in ("pin","unpin","unpin_all") else "edges"])
                         for t in targets)
@@ -493,6 +583,8 @@ class Panel(Palette):
             scope.verify(targets, geometry=False)
             preserve = (lambda: scope.preserve_marks(targets,result,keep_outside=mode in ("seam_unfold","seam_pack"))) if mode in scope.TOPOLOGY_OPS else None
             kinds = host.apply(meshes, result, after_write=preserve, metadata=metadata, verify_unchanged=need_verify)
+            if metadata:
+                uv_marks.invalidate()
             if from_rizom and self.session is not None:
                 self.session.commit_result(result, meshes)
             changed = bool(metadata) or any(kind != "same" for kind in kinds)
@@ -509,6 +601,7 @@ class Panel(Palette):
             suffix = "   ·   %d %s" % (count, unit)
         undo = "   ·   Ctrl+Z" if changed and cmds.undoInfo(q=True,state=True) else ""
         self.status(name + ("完成" if changed else " · 无变化") + suffix + undo)
+        _record_repeat(mode)
         self.schedule_selection()
 
     def cancel(self):
@@ -671,3 +764,8 @@ def close():
 
 def start(mode, *_):
     show().start(mode)
+
+
+def repeat(mode):
+    target = _widget if (_widget is not None and isValid(_widget) and not _widget.closed) else show()
+    target.start(mode, from_repeat=True)

@@ -16,7 +16,7 @@ ACTIONS = {
     "optimize": ("优化", "松弛选中的 UV，减少拉伸。求解时使用已设置的边约束和固定点。"),
     "pack": ("排布", "按像素间距排布 UV 壳。选中一个面即可排布它所在的壳。"),
     "sharp": ("按锐边展开", "按锐边角度重新切开整个模型并展开。"),
-    "mosaic": ("Mosaic 展开", "用 RizomUV Mosaic 为整个模型自动切缝并展开。"),
+    "mosaic": ("马赛克展开", "用 RizomUV 马赛克算法为整个模型自动切缝并展开。"),
     "macro": ("运行 Lua 宏", "在当前模型上运行自己的 RizomUV Lua 文件。"),
     "sample": ("拾取", "读取所选壳的纹素密度，填入左侧数值。多个壳按面积加权。"),
     "density": ("应用", "分别缩放每个选中的 UV 壳，使其达到左侧的目标密度。"),
@@ -26,13 +26,13 @@ ACTIONS = {
     "edge_v": ("垂直约束", "给所选边添加垂直约束。UV 编辑器用橙线标出，展开和优化时生效。"),
     "edge_a": ("沿线约束", "给所选边链添加对齐约束。UV 编辑器用紫线标出，展开和优化时生效。"),
     "edge_clear": ("解除约束", "解除所选边的方向约束，并清除对应的彩色标记。"),
-    "pin": ("固定点", "固定所选 UV 在展开、优化时的位置。"),
+    "pin": ("固定点", "固定所选 UV 在展开、优化时的位置。UV 编辑器用红点标出。"),
     "unpin": ("解除固定", "解除所选 UV 上的固定点。"),
     "unpin_all": ("清除全部固定点", "清除所选模型当前 UV 集上的全部固定点。可撤销。"),
     "straight_h": ("水平拉直", "将每段相连的选中边沿 U 水平拉直。"),
     "straight_v": ("垂直拉直", "将每段相连的选中边沿 V 垂直拉直。"),
     "straight": ("沿线拉直", "将每段相连的选中边沿自身方向拉成直线。"),
-    "parallel": ("平行", "使用 RizomUV 的 Parallelize 处理选中的边链。"),
+    "parallel": ("平行", "使用 RizomUV 平行算法整理选中的边链。"),
     "grid": ("四边格", "将所选四边面网格整理为规则格子。"),
     "align_u": ("对齐 U", "让所选 UV 使用同一 U 坐标。按壳操作时对齐各壳的 U 中心。"),
     "align_v": ("对齐 V", "让所选 UV 使用同一 V 坐标。按壳操作时对齐各壳的 V 中心。"),
@@ -245,15 +245,40 @@ class Palette(W.QWidget):
         for kind, name in (("pins","选中固定点"), ("edges","选中约束边")):
             entry = mark_actions.addAction(name)
             entry.triggered.connect(lambda _checked=False, k=kind: self.select_marks(k))
+        select_grp = mark_actions.addAction("选中同组壳")
+        select_grp.setIcon(self.atlas.icon("group_new"))
+        select_grp.triggered.connect(lambda _checked=False: self.select_group())
+        select_lock = mark_actions.addAction("选中锁定壳")
+        select_lock.setIcon(self.atlas.icon("lock_toggle"))
+        select_lock.triggered.connect(lambda _checked=False: self.select_locked())
         mark_actions.addSeparator()
         clear = mark_actions.addAction(ACTIONS["unpin_all"][0])
         clear.setIcon(self.atlas.icon("unpin_all"))
         clear.triggered.connect(lambda: self.start("unpin_all"))
         self.actions["unpin_all"] = clear
+        clear_grp = mark_actions.addAction(ACTIONS["group_clear"][0])
+        clear_grp.setIcon(self.atlas.icon("group_ungroup"))
+        clear_grp.triggered.connect(lambda: self.start("group_clear"))
+        self.actions["group_clear"] = clear_grp
+        clear_lock = mark_actions.addAction(ACTIONS["lock_clear"][0])
+        clear_lock.setIcon(self.atlas.icon("lock_toggle"))
+        clear_lock.triggered.connect(lambda: self.start("lock_clear"))
+        self.actions["lock_clear"] = clear_lock
         self.mark_menu.setMenu(mark_actions)
         title.addWidget(self.mark_menu)
         self.action_row(("cut", "weld", "pin", "unpin"))
         self.action_row(("edge_h", "edge_v", "edge_a", "edge_clear"))
+
+        self.section("分组与锁定")
+        self.strips((("分组操作", ar.GROUP_ACTIONS), ("分组模式", ar.GROUP_MODES), ("锁定选项", ar.LOCKING)))
+        self.group_bar = W.QWidget()
+        self.group_bar.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
+        self.group_bar_layout = W.QVBoxLayout(self.group_bar)
+        self.group_bar_layout.setContentsMargins(0, 2, 0, 0)
+        self.group_bar_layout.setSpacing(3)
+        self.group_bar.hide()
+        self._group_chip_sig = ()
+        self.flow.addWidget(self.group_bar)
 
         title = self.section("旋转")
         angle = self.field("rotation", -360, 360, "自定义旋转角度", "°", 1)
@@ -266,7 +291,7 @@ class Palette(W.QWidget):
         self.action_row(("left", "right", "half"), "rotation")
         self.flow, _ = self.fold("arrange", "对齐与堆叠")
         self.arrangement_page()
-        self.flow, _ = self.fold("seams", "自动切缝  |  Full AUTO UVs")
+        self.flow, _ = self.fold("seams", "自动切缝")
         self.seam_page()
         self.stack.addStretch(1)
 
@@ -326,6 +351,7 @@ class Palette(W.QWidget):
     def toggle(self, key, title, tip):
         item = W.QPushButton(title)
         item.setObjectName("switch")
+        item.setFocusPolicy(C.Qt.NoFocus)
         item.setCheckable(True)
         item.setChecked(self.prefs[key])
         item.setToolTip(tip)
@@ -367,18 +393,18 @@ class Palette(W.QWidget):
         self.flow.addWidget(band)
 
     def arrangement_page(self):
-        self.native_header("Align | Straighten | Flip | Fit",
+        self.native_header("对齐 · 拉直 · 翻转 · 贴合",
                            "在 Maya 选一条边链可拉直，选四边面可整理网格。要保持壳形状并对齐或分布，"
-                           "使用上方的「UV 壳」。按接缝对齐时，请在 UV 编辑器选择接缝一侧的两个相邻 UV。")
-        px = self.toggle("fit_pixels", "Px", "按像素网格贴合；关闭时使用设置里的 U/V 网格细分。")
-        multi = self.toggle("fit_multi", "M", "为每个壳或独立选区分别贴合网格。")
-        self.strips((("Straighten", ar.STRAIGHT), ("Fit to Grid", (px, multi) + ar.FIT)))
-        flip = self.choice("flip_space", (("Local","Local"),("Multi","Multi"),("Tile","Tile"),("World","World")),
-                           "翻转基准：选区、每个壳、所在图块或世界 UV 原点")
-        self.strips((("Flip", (flip,) + ar.FLIP), ("Stack Sym.", ar.SYMMETRY)))
-        crush = self.toggle("crush", "Crush", "将元素压到对齐线；关闭时保留每个元素的形状。")
-        self.strips((("Align", (crush,) + ar.ALIGN), ("Align Island", ar.ISLAND_ALIGN)))
-        gap = self.choice("gap_mode", (("Pixel","Pixel"),("UV","Real"),("Auto","Available")),
+                           "请使用上方的「UV 壳」。按接缝对齐时，请在 UV 编辑器选择接缝一侧的两个相邻 UV。")
+        px = self.toggle("fit_pixels", "像素", "按像素网格贴合；关闭时使用设置里的 U/V 网格细分。")
+        multi = self.toggle("fit_multi", "逐壳", "为每个壳或独立选区分别贴合网格。")
+        self.strips((("拉直与网格", ar.STRAIGHT), ("贴合网格", (px, multi) + ar.FIT)))
+        flip = self.choice("flip_space", (("局部","Local"),("逐壳","Multi"),("图块","Tile"),("世界","World")),
+                           "翻转基准：选区局部、每个壳、所在图块或世界 UV 原点")
+        self.strips((("翻转", (flip,) + ar.FLIP), ("对称堆叠", ar.SYMMETRY)))
+        crush = self.toggle("crush", "压平", "将元素压到对齐线；关闭时保留每个元素的形状。")
+        self.strips((("对齐", (crush,) + ar.ALIGN), ("按边对齐壳", ar.ISLAND_ALIGN)))
+        gap = self.choice("gap_mode", (("像素","Pixel"),("UV","Real"),("自动","Available")),
                           "相邻元素净间距：像素、UV 单位或现有可用空间")
         gap_value = W.QStackedWidget()
         gap_value.setFixedWidth(42)
@@ -389,20 +415,20 @@ class Palette(W.QWidget):
         gap_value.setSizePolicy(W.QSizePolicy.Fixed, W.QSizePolicy.Fixed)
         gap_value.setFixedHeight(max(gap_value.widget(i).sizeHint().height() for i in range(gap_value.count())))
         gap.currentIndexChanged.connect(gap_value.setCurrentIndex)
-        group = self.toggle("group_mode", "Enable", "分布时将已堆叠分组的壳作为整体。")
-        self.strips((("Distribute", ar.DISTRIBUTE), ("Distribute Space", (gap, gap_value) + ar.GAP),
-                     ("Group", (group,))))
-        self.native_header("TopoCopy | Stack",
+        group = self.toggle("group_mode", "启用", "分布时将已分组的壳作为整体。")
+        self.strips((("均分分布", ar.DISTRIBUTE), ("等距间距", (gap, gap_value) + ar.GAP),
+                     ("按组", (group,))))
+        self.native_header("相似拓扑复制与堆叠",
                            "先选源壳，再加选目标壳。需要固定参考时点「取源」。底部图标从左到右是选择相似、"
-                           "更新 UV、堆叠、堆叠并分组。Visible 在已选模型中查找，Similarity 越小匹配越严格。")
-        self.flow.addWidget(label("Settings", "stripTitle"))
+                           "更新 UV、堆叠、堆叠并分组。「全部可见」指已选模型中的所有壳，相似度容差越小匹配越严格。")
+        self.flow.addWidget(label("匹配设置", "stripTitle"))
         for title, key, choices, tip in (
-            ("Topology reference","topology",(("Cut","Cut"),("Uncut","Uncut")), "按已切 UV 拓扑或原始三维拓扑比较"),
-            ("Symmetry mode","orientation",(("Both","Both"),("Straight","Straight"),("Symmetric","Symmetric")),
+            ("拓扑基准","topology",(("切缝后","Cut"),("原始三维","Uncut")), "按已切 UV 拓扑或原始三维拓扑比较"),
+            ("对称匹配","orientation",(("同向与镜像","Both"),("仅同向","Straight"),("仅镜像","Symmetric")),
              "匹配同向、镜像或两种方向"),
-            ("Island Source","source_mode",(("First Selected to Selection","first"),
-             ("First Selected to Visible","visible"),("Selection to Visible","sources"),("Within Selection","auto")),
-             "指定源壳与候选范围。Visible 指已选模型内的壳。")):
+            ("源壳范围","source_mode",(("首壳 → 当前选区","first"),
+             ("首壳 → 全部可见","visible"),("选区 → 全部可见","sources"),("选区内互配","auto")),
+             "指定源壳与候选范围。「全部可见」指已选模型内的所有壳。")):
             row = hbox()
             prompt = label(title)
             prompt.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
@@ -420,7 +446,7 @@ class Palette(W.QWidget):
                 row.addWidget(choice)
             self.flow.addLayout(row)
         row = hbox()
-        row.addWidget(label("Similarity"))
+        row.addWidget(label("相似度容差"))
         slider = W.QSlider(C.Qt.Horizontal)
         slider.setMinimumWidth(30)
         slider.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
@@ -437,16 +463,17 @@ class Palette(W.QWidget):
         row.addWidget(slider, 1)
         row.addWidget(field)
         self.flow.addLayout(row)
-        self.strips((("Tools", ar.TOPO),))
+        self.strips((("操作", ar.TOPO),))
 
     def seam_page(self):
-        self.flow.addWidget(label("Master Seam Tool Selector", "stripTitle"))
+        self.flow.addWidget(label("自动切缝算法", "stripTitle"))
         row = hbox(spacing=2)
         self.algorithm_group = W.QButtonGroup(self)
         self.algorithms, self.algorithm_pages = {}, {}
         for key, title, tip, _ in autoseams.TOOLS:
             item = W.QToolButton()
             item.setObjectName("algorithm")
+            item.setFocusPolicy(C.Qt.NoFocus)
             item.setCheckable(True)
             item.setText(title)
             item.setAccessibleName(title)
@@ -460,7 +487,7 @@ class Palette(W.QWidget):
             self.algorithms[key] = item
             row.addWidget(item,1)
         self.flow.addLayout(row)
-        self.flow.addWidget(label("Algorithm Options", "stripTitle"))
+        self.flow.addWidget(label("算法参数", "stripTitle"))
         for key, _, _, _ in autoseams.TOOLS:
             page = W.QWidget()
             opts = W.QVBoxLayout(page)
@@ -469,11 +496,11 @@ class Palette(W.QWidget):
             self.algorithm_pages[key] = page
             self.flow.addWidget(page)
             self.algorithm_options(key, opts)
-        self.flow.addWidget(label("Check Overlaps and Limit Stretch", "stripTitle"))
+        self.flow.addWidget(label("重叠检测与拉伸限制", "stripTitle"))
         row = hbox()
-        check = self.toggle("seam_check","Enable","检测重叠与拉伸，必要时增补切线。")
+        check = self.toggle("seam_check","启用","检测重叠与拉伸，必要时增补切线。")
         row.addWidget(check)
-        stretch_label = label("Stretch Limiter")
+        stretch_label = label("拉伸限制")
         stretch_label.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Fixed)
         row.addWidget(stretch_label,1)
         quality = self.field("seam_quality",0.,1.,"拉伸限制强度",decimals=3)
@@ -484,7 +511,7 @@ class Palette(W.QWidget):
         check.toggled.connect(quality.setEnabled)
         quality.setEnabled(check.isChecked())
         self.flow.addLayout(row)
-        show = W.QCheckBox("Show Advanced Options")
+        show = W.QCheckBox("显示高级选项")
         show.setToolTip("显示自动切缝高级选项")
         show.setChecked(self.prefs["seam_advanced"])
         show.toggled.connect(lambda on: self.save_field("seam_advanced",on))
@@ -499,7 +526,7 @@ class Palette(W.QWidget):
         self.flow.addWidget(advanced)
         advanced.setVisible(show.isChecked())
         show.toggled.connect(advanced.setVisible)
-        self.strips((("Select or Full AUTO",tuple(autoseams.ACTIONS)),))
+        self.strips((("执行自动切缝",tuple(autoseams.ACTIONS)),))
         current = self.prefs["seam_tool"]
         self.choose_algorithm(current if current in self.algorithms else "pelt", save=False)
 
@@ -513,19 +540,19 @@ class Palette(W.QWidget):
     def algorithm_options(self, key, layout):
         row = hbox()
         if key == "pelt":
-            row.addWidget(self.toggle("seam_open","PELT","连接骨架末端，生成开口切线。"))
+            row.addWidget(self.toggle("seam_open","骨架开口","连接骨架末端，生成开口切线。"))
             row.addStretch()
-            for name, text in (("trunk","Trunk"),("branch","Branch"),("leaf","Leaf")):
-                row.addWidget(self.toggle("seam_"+name,text,"选择骨架的"+dict(trunk="主干",branch="分支",leaf="叶端")[name]+"截面。"))
+            for name, text in (("trunk","主干"),("branch","分支"),("leaf","叶端")):
+                row.addWidget(self.toggle("seam_"+name,text,"选择骨架的"+text+"截面。"))
         elif key == "sharp":
-            row.addWidget(label("Angle Limit"),1)
+            row.addWidget(label("夹角阈值"),1)
             field = self.field("seam_angle",0.,180.,"相邻面法线夹角阈值","°",1)
             field.setFixedWidth(76)
             field.setSizePolicy(W.QSizePolicy.Fixed,W.QSizePolicy.Fixed)
             row.addWidget(field)
         elif key == "mosaic":
-            row.addWidget(label("Force"))
-            force = self.field("seam_force",0.,1.,"Mosaic 分割强度",decimals=3)
+            row.addWidget(label("分割强度"))
+            force = self.field("seam_force",0.,1.,"马赛克分割强度",decimals=3)
             force.setSingleStep(.05)
             row.addWidget(force,1)
             presets = W.QPushButton("强度预设")
@@ -535,10 +562,10 @@ class Palette(W.QWidget):
             presets.setMenu(menu)
             row.addWidget(presets)
             row.addWidget(self.toggle("seam_fit_cones","锥面拟合","拟合圆柱面和锥面。"))
-            row.addWidget(self.toggle("seam_straighten","直边","拉直 Mosaic 分区的边界。"))
+            row.addWidget(self.toggle("seam_straighten","直边","拉直分区的边界。"))
             layout.addLayout(row)
             row = hbox()
-            manual = self.toggle("seam_manual","指定壳数","按每个输入壳的指定分块数进行 Mosaic 分割。")
+            manual = self.toggle("seam_manual","指定壳数","按每个输入壳的指定分块数进行马赛克分割。")
             row.addWidget(manual)
             count = self.field("seam_count",1,65536,"每个输入壳的目标分块数")
             row.addWidget(count,1)
@@ -558,6 +585,7 @@ class Palette(W.QWidget):
                 short = edge.replace("P","+").replace("M","−")
                 item = W.QPushButton(short)
                 item.setObjectName("switch")
+                item.setFocusPolicy(C.Qt.NoFocus)
                 item.setToolTip("选择虚拟盒 "+short+" 两面的交界。")
                 item.setCheckable(True)
                 item.setChecked(bool(self.prefs["seam_box_mask"] & (1<<i)))
@@ -573,7 +601,7 @@ class Palette(W.QWidget):
     def advanced_options(self, layout):
         row = hbox()
         row.addWidget(label("细节降噪"))
-        choice = self.choice("seam_smooth",(("Off","Off"),("On","On"),("顶点色 R","Map")),
+        choice = self.choice("seam_smooth",(("关闭","Off"),("开启","On"),("顶点色 R","Map")),
                              "顶点色模式使用所选模型当前颜色集的红通道控制降噪权重。")
         row.addWidget(choice)
         row.addWidget(label("混合"))
@@ -590,14 +618,14 @@ class Palette(W.QWidget):
         smoothing(choice.currentIndex())
         layout.addLayout(row)
         row = hbox()
-        for key, title, tip in (("seam_handles","Cut Handles","切开环柄"),
-                               ("seam_gaps","Link Gaps","连接开口"),("seam_cylinders","Open Cylinders","沿四边环线打开圆柱和挤出结构")):
+        for key, title, tip in (("seam_handles","切开环柄","切开环柄"),
+                               ("seam_gaps","连接开口","连接开口"),("seam_cylinders","切开圆柱","沿四边环线打开圆柱和挤出结构")):
             row.addWidget(self.toggle(key,title,tip),1)
         layout.addLayout(row)
         for key,title,tip,controls in (
-            ("seam_reweld","ReWeld","在满足阈值时重新焊接多余切线。",
+            ("seam_reweld","自动回焊","在满足阈值时重新焊接多余切线。",
              (("seam_threshold","阈值",0.,100.,3),("seam_polymax","面数",1,1000000,None),("seam_lengthmax","长度",0.,10000.,3))),
-            ("seam_limit","Size Limiter","再次切分相对长度过大的壳。",
+            ("seam_limit","尺寸切分","再次切分相对长度过大的壳。",
              (("seam_ratio","长度比",.01,10000.,2),))):
             row = hbox()
             toggle = self.toggle(key,title,tip)
@@ -611,7 +639,7 @@ class Palette(W.QWidget):
             layout.addLayout(row)
         row = hbox()
         row.addWidget(label("检测展开"))
-        row.addWidget(self.choice("seam_flatten",(("Auto","Auto"),("Unfold","Unfold"),("平均法线","Average"),("Box","Box")),
+        row.addWidget(self.choice("seam_flatten",(("自动","Auto"),("展开","Unfold"),("平均法线","Average"),("盒式投影","Box")),
                                   "检测重叠与拉伸时的展开方式。"))
         row.addWidget(self.toggle("seam_fill","补孔","展开计算时临时填补边界孔洞。"),1)
         row.addWidget(self.toggle("seam_prevent","防翻转与重叠","展开时防止三角翻转和边界自交。"),1)
@@ -649,9 +677,10 @@ class Palette(W.QWidget):
         title, tip = ACTIONS[key]
         item = W.QToolButton()
         item.setObjectName(style)
-        edge_color = mark_display.EDGE_COLORS.get(scope.MARKS.get(key))
-        if edge_color:
-            item.setStyleSheet("QToolButton:enabled { border-bottom: 2px solid %s; }" % edge_color)
+        item.setFocusPolicy(C.Qt.NoFocus)
+        mark_color = mark_display.MARK_COLORS.get(scope.MARKS.get(key))
+        if mark_color:
+            item.setStyleSheet("QToolButton:enabled { border-bottom: 2px solid %s; }" % mark_color)
         item.setText(title)
         item.setToolTip(tip)
         item.setAccessibleName(title)
@@ -682,3 +711,66 @@ class Palette(W.QWidget):
         for mode in modes:
             row.addWidget(self.action(mode, style), 1)
         self.flow.addLayout(row)
+
+    def set_group_chips(self, groups):
+        sig = tuple((g["token"], g["label"], g["color"], g["count"], g["selected"], g["locked"], g["mode"])
+                    for g in groups)
+        if sig == self._group_chip_sig:
+            return
+        self._group_chip_sig = sig
+        while self.group_bar_layout.count():
+            item = self.group_bar_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not groups:
+            self.group_bar.hide()
+            return
+        per_row = 4
+        for start in range(0, len(groups), per_row):
+            chunk = groups[start:start + per_row]
+            row_widget = W.QWidget(self.group_bar)
+            row = hbox(row_widget, 3)
+            for g in chunk:
+                color = g["color"]
+                selected = g["selected"]
+                mode_name = "已锁定" if g["locked"] else ar.GROUP_MODE_NAMES.get(g["mode"], g["mode"])
+                tip = "%s · %s · %d 个壳\n点击选中整组（Shift 加选/切换 · Ctrl 减选）" % (
+                    g["label"], mode_name, g["count"]
+                )
+                chip = W.QToolButton(row_widget)
+                chip.setFocusPolicy(C.Qt.NoFocus)
+                chip.setText("%s · %d" % (g["label"], g["count"]))
+                chip.setToolTip(tip)
+                chip.setAccessibleName(g["label"])
+                chip.setCursor(C.Qt.PointingHandCursor)
+                chip.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Fixed)
+                if selected:
+                    chip.setStyleSheet(
+                        "QToolButton { color: #ffffff; font-size: 11px; font-weight: 600; "
+                        "background: #3d484d; border: 1.5px solid %s; border-left: 5px solid %s; "
+                        "border-radius: 3px; min-height: 21px; padding: 0px 4px; }"
+                        "QToolButton:hover { background: #4b585e; }" % (color, color)
+                    )
+                else:
+                    chip.setStyleSheet(
+                        "QToolButton { color: #dfe4e4; font-size: 11px; "
+                        "background: #2c3134; border: 1px solid #41484b; border-left: 4px solid %s; "
+                        "border-radius: 3px; min-height: 21px; padding: 0px 4px; }"
+                        "QToolButton:hover { background: #3b4246; border-color: %s; }" % (color, color)
+                    )
+                tok = g["token"]
+                lbl = g["label"]
+                chip.clicked.connect(lambda _checked=False, t=tok, lb=lbl: self._click_group_chip(t, lb))
+                row.addWidget(chip, 1)
+            for _ in range(per_row - len(chunk)):
+                row.addStretch(1)
+            self.group_bar_layout.addWidget(row_widget)
+        self.group_bar.show()
+
+    def _click_group_chip(self, token, label):
+        mods = W.QApplication.keyboardModifiers()
+        shift = bool(mods & C.Qt.ShiftModifier)
+        ctrl = bool(mods & C.Qt.ControlModifier)
+        sel_mode = "add" if (shift and ctrl) else "deselect" if ctrl else "toggle" if shift else "replace"
+        self.select_group_token(token, sel_mode, label)

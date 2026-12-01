@@ -593,6 +593,44 @@ def _apply_weld(targets, request):
     return results
 
 
+def stack_shells(targets, align_groups):
+    """Center-align member UV shells onto each group's reference shell BBox center."""
+    results = [(list(t.mesh.uv), t.mesh.uv_faces) for t in targets]
+    shell_uvs_by_target = []
+    for n, t in enumerate(targets):
+        sids = _shell_ids(t)
+        by_sid = {}
+        for uid, sid in enumerate(sids):
+            by_sid.setdefault(sid, []).append(uid)
+        shell_uvs_by_target.append(by_sid)
+
+    for ref_key, members in align_groups:
+        ref_n, ref_sid = ref_key
+        ref_ids = shell_uvs_by_target[ref_n].get(ref_sid)
+        if not ref_ids:
+            continue
+        ru0, ru1 = _bounds(targets, [(ref_n, ref_ids)], 0)
+        rv0, rv1 = _bounds(targets, [(ref_n, ref_ids)], 1)
+        rc_u, rc_v = (ru0 + ru1) * 0.5, (rv0 + rv1) * 0.5
+        for n, sid in members:
+            if (n, sid) == ref_key:
+                continue
+            ids = shell_uvs_by_target[n].get(sid)
+            if not ids:
+                continue
+            u0, u1 = _bounds(targets, [(n, ids)], 0)
+            v0, v1 = _bounds(targets, [(n, ids)], 1)
+            du = rc_u - (u0 + u1) * 0.5
+            dv = rc_v - (v0 + v1) * 0.5
+            if abs(du) <= 1e-12 and abs(dv) <= 1e-12:
+                continue
+            coords = results[n][0]
+            for i in ids:
+                u, v = coords[i]
+                _store(coords, i, u + du, v + dv)
+    return results
+
+
 def evaluate(targets, request):
     """Evaluate local-only tools immediately without waking RizomUV.
 

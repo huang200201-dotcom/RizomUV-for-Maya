@@ -12,8 +12,9 @@ except ImportError:
     from PySide2 import QtCore, QtGui, QtWidgets as QtW
     from shiboken2 import isValid, wrapInstance
 
-from . import mark_display
-from .mark_display import EDGE_COLORS, edge_segments, fast_edge_segments
+from . import arrangement as ar, mark_display, scope
+from .mark_display import (EDGE_COLORS, PIN_COLOR, SOLID_GROUP_MODES,
+                           fast_mark_geometry, mark_geometry)
 
 _COMMAND = "rizomUVMarkViewContext"
 _TOOLS = {"selectSuperContext", "moveSuperContext", "RotateSuperContext", "scaleSuperContext"}
@@ -69,6 +70,9 @@ class _Layer(QtW.QWidget):
         self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
         self.setFocusPolicy(QtCore.Qt.NoFocus)
         self.lines = {}
+        self.pins = ()
+        self.groups = ()
+        self.hover_token = None
         self.bounds = None
         self.clip = None
         self._pens = {}
@@ -76,6 +80,60 @@ class _Layer(QtW.QWidget):
             pen = QtGui.QPen(QtGui.QColor(color))
             pen.setWidthF(2.5)
             self._pens[kind] = pen
+        self._pin_pen = QtGui.QPen(QtGui.QColor("#181A1F"))
+        self._pin_pen.setWidthF(1.25)
+        self._pin_brush = QtGui.QBrush(QtGui.QColor(PIN_COLOR))
+        self._group_styles = {}
+        self._badge_font = QtGui.QFont()
+        self._badge_font.setPointSizeF(7.5)
+        self._badge_font.setBold(True)
+        self._badge_text_pen = QtGui.QPen(QtGui.QColor("#111317"))
+        self._badge_hi_pen = QtGui.QPen(QtGui.QColor("#FFFFFF"))
+        self._badge_hi_pen.setWidthF(1.4)
+
+    def _style_for(self, color_hex, solid, selected, hovered):
+        key = (color_hex, solid, selected, hovered)
+        style = self._group_styles.get(key)
+        if style is None:
+            qc = QtGui.QColor(color_hex)
+            pen = QtGui.QPen(qc.lighter(115) if (selected or hovered) else qc)
+            pen.setWidthF(2.4 if selected else (1.9 if (solid or hovered) else 1.5))
+            pen.setStyle(QtCore.Qt.SolidLine if solid else QtCore.Qt.DashLine)
+            fill = QtGui.QColor(qc)
+            fill.setAlpha(42 if selected else (28 if (solid or hovered) else 16))
+            badge = QtGui.QColor(qc.lighter(112) if (selected or hovered) else qc)
+            badge.setAlpha(240 if (selected or hovered) else 225)
+            style = (pen, QtGui.QBrush(fill), QtGui.QBrush(badge))
+            self._group_styles[key] = style
+        return style
+
+    def _group_geometry(self, item, left, top, sx, sy):
+        token, mode, locked, color_hex, label, selected, u0, v0, u1, v1 = item
+        pad = 3.0
+        x0 = (u0 - left) * sx - pad
+        y0 = (top - v1) * sy - pad
+        x1 = (u1 - left) * sx + pad
+        y1 = (top - v0) * sy + pad
+        rect = QtCore.QRectF(x0, y0, max(6.0, x1 - x0), max(6.0, y1 - y0))
+        bw = max(18.0, len(label) * 7.2 + 8.0)
+        bh = 15.0
+        by = rect.top() - bh - 1.0
+        if by < 2.0:
+            by = rect.top() + 2.0
+        badge = QtCore.QRectF(rect.left(), by, bw, bh)
+        return rect, badge
+
+    def badge_at(self, px, py):
+        if not self.bounds or not self.groups or self.width() <= 0 or self.height() <= 0:
+            return None
+        left, right, bottom, top = self.bounds
+        sx, sy = self.width() / (right - left), self.height() / (top - bottom)
+        pt = QtCore.QPointF(px, py)
+        for item in reversed(self.groups):
+            _, badge = self._group_geometry(item, left, top, sx, sy)
+            if badge.adjusted(-2.0, -2.0, 2.0, 2.0).contains(pt):
+                return item[0]
+        return None
 
     def place(self, canvas):
         rect = QtCore.QRect(canvas.mapToGlobal(QtCore.QPoint(0, 0)), canvas.size())
@@ -109,18 +167,42 @@ class _Layer(QtW.QWidget):
             self.show()
 
     def paintEvent(self, event):
-        if not self.bounds or not self.lines:
+        if not self.bounds or (not self.lines and not self.pins and not self.groups):
             return
         left, right, bottom, top = self.bounds
         sx, sy = self.width() / (right - left), self.height() / (top - bottom)
         QLineF = QtCore.QLineF
+        QPointF = QtCore.QPointF
+        QRectF = QtCore.QRectF
         p = QtGui.QPainter(self)
         try:
             p.setRenderHint(QtGui.QPainter.Antialiasing)
+            if self.groups:
+                p.setFont(self._badge_font)
+                for item in self.groups:
+                    token, mode, locked, color_hex, label, selected, _u0, _v0, _u1, _v1 = item
+                    hovered = token == self.hover_token
+                    solid = locked or mode in SOLID_GROUP_MODES
+                    pen, fill_brush, badge_brush = self._style_for(color_hex, solid, selected, hovered)
+                    rect, badge = self._group_geometry(item, left, top, sx, sy)
+                    p.setPen(pen)
+                    p.setBrush(fill_brush)
+                    p.drawRoundedRect(rect, 3.0, 3.0)
+                    p.setPen(self._badge_hi_pen if (selected or hovered) else QtCore.Qt.NoPen)
+                    p.setBrush(badge_brush)
+                    p.drawRoundedRect(badge, 3.0, 3.0)
+                    p.setPen(self._badge_text_pen)
+                    p.drawText(badge, QtCore.Qt.AlignCenter, label)
             for kind, lines in self.lines.items():
                 p.setPen(self._pens[kind])
                 p.drawLines([QLineF((u - left) * sx, (top - v) * sy, (x - left) * sx, (top - y) * sy)
                              for u, v, x, y in lines])
+            if self.pins:
+                p.setPen(self._pin_pen)
+                p.setBrush(self._pin_brush)
+                r = 4.0
+                for u, v in self.pins:
+                    p.drawEllipse(QPointF((u - left) * sx, (top - v) * sy), r, r)
         finally:
             p.end()
 
@@ -132,21 +214,35 @@ class _CanvasFilter(QtCore.QObject):
         super().__init__()
         self._service = service
         self._view = view
+        self._swallow_release = False
 
     def eventFilter(self, obj, event):
         etype = event.type()
         if (etype == QtCore.QEvent.MouseButtonPress and obj is self._view.canvas
                 and event.button() == QtCore.Qt.LeftButton
                 and not (event.modifiers() & QtCore.Qt.AltModifier)):
+            pos = event.position() if hasattr(event, "position") else event.localPos()
+            hit = self._view.layer.badge_at(pos.x(), pos.y()) if isValid(self._view.layer) else None
+            if hit is not None:
+                self._swallow_release = True
+                mods = event.modifiers()
+                shift = bool(mods & QtCore.Qt.ShiftModifier)
+                ctrl = bool(mods & QtCore.Qt.ControlModifier)
+                sel_mode = "add" if (shift and ctrl) else "deselect" if ctrl else "toggle" if shift else "replace"
+                self._service.select_group_badge(self._view, hit, sel_mode)
+                return True
             bounds = self._view.bounds()
             w, h = obj.width(), obj.height()
             if bounds is not None and w > 0 and h > 0:
-                pos = event.position() if hasattr(event, "position") else event.localPos()
                 left, right, bottom, top = bounds
                 u = left + (pos.x() / w) * (right - left)
                 v = top - (pos.y() / h) * (top - bottom)
                 is_replace = not (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier))
                 self._service.record_uv_click(u, v, is_replace)
+        elif (etype == QtCore.QEvent.MouseButtonRelease and obj is self._view.canvas
+                and event.button() == QtCore.Qt.LeftButton and self._swallow_release):
+            self._swallow_release = False
+            return True
         if etype in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
             self._view.needs_place = True
             self._service.request_fast_sync()
@@ -155,8 +251,16 @@ class _CanvasFilter(QtCore.QObject):
             self._service.request_fast_sync()
         elif etype in (QtCore.QEvent.Wheel, QtCore.QEvent.MouseButtonRelease):
             self._service.request_fast_sync()
-        elif etype == QtCore.QEvent.MouseMove and event.buttons():
-            self._service.request_fast_sync()
+        elif etype == QtCore.QEvent.MouseMove:
+            if event.buttons():
+                self._service.request_fast_sync()
+            elif obj is self._view.canvas and isValid(self._view.layer) and self._view.layer.groups:
+                pos = event.position() if hasattr(event, "position") else event.localPos()
+                hit = self._view.layer.badge_at(pos.x(), pos.y())
+                if hit != self._view.layer.hover_token:
+                    self._view.layer.hover_token = hit
+                    if self._view.layer.isVisible():
+                        self._view.layer.repaint()
         return False
 
 
@@ -222,6 +326,31 @@ class _View:
             _command("deleteUI -toolContext " + self.context_name)
 
 
+def _merge_group_boxes(box_lists, selected_tokens=()):
+    merged = {}
+    for boxes in box_lists:
+        for token, mode, locked, color_hex, u0, v0, u1, v1 in boxes:
+            prev = merged.get(token)
+            if prev is None:
+                merged[token] = [mode, locked, color_hex, u0, v0, u1, v1]
+            else:
+                prev[1] = prev[1] and locked
+                if u0 < prev[3]: prev[3] = u0
+                if v0 < prev[4]: prev[4] = v0
+                if u1 > prev[5]: prev[5] = u1
+                if v1 > prev[6]: prev[6] = v1
+    out = []
+    idx = 0
+    for token, (mode, locked, color_hex, u0, v0, u1, v1) in merged.items():
+        if token.startswith("__lock_"):
+            label = "L"
+        else:
+            idx += 1
+            label = ar.group_badge_text(idx, mode, locked)
+        out.append((token, mode, locked, color_hex, label, token in selected_tokens, u0, v0, u1, v1))
+    return tuple(out)
+
+
 class _Service:
     def __init__(self):
         self.views = {}
@@ -231,6 +360,7 @@ class _Service:
         self.refreshing = False
         self.scan_after = 0
         self.dirty_shapes = set()
+        self.selected_tokens = frozenset()
         self._fast_scheduled = False
         self.last_uv_click = None
         self.last_replace_click = None
@@ -250,6 +380,23 @@ class _Service:
         self.last_uv_click = (now, u, v)
         if is_replace:
             self.last_replace_click = (now, u, v)
+
+    def select_group_badge(self, view, token, mode="replace"):
+        shapes = [shape for shape, _ in (view.shapes or ())]
+        try:
+            if scope.select_group_by_token(token, shapes=shapes, mode=mode):
+                self.invalidate()
+        except (RuntimeError, ValueError, TypeError):
+            pass
+
+    def _selected_tokens_for(self, shapes):
+        if not shapes:
+            return frozenset()
+        try:
+            groups = scope.list_groups_for_shapes([s for s, _ in shapes])
+            return frozenset(g["token"] for g in groups if g["selected"])
+        except (RuntimeError, ValueError, TypeError):
+            return frozenset()
 
     def sync_now(self):
         if self.refreshing or not self.views:
@@ -288,23 +435,33 @@ class _Service:
                 continue
             if view.context is None or not view.shapes:
                 continue
-            need_lines = any(shape in dirty or shape not in self.cache for shape, _ in view.shapes)
-            if not need_lines and dragging and layer.lines:
+            need_marks = any(shape in dirty or shape not in self.cache for shape, _ in view.shapes)
+            if not need_marks and dragging and (layer.lines or layer.pins or layer.groups):
                 # During continuous UV drags, DG dirty may already be set; re-reading cached
                 # UV coordinates takes ~0.03 ms and guarantees zero dropped drag frames.
-                need_lines = True
+                need_marks = True
             changed = False
-            if need_lines:
+            if need_marks:
                 groups = {}
+                pins = []
+                box_lists = []
                 for shape, faces in view.shapes:
-                    segs = fast_edge_segments(shape, faces)
-                    self.cache.setdefault(shape, {})[faces] = segs
-                    for kind, lines in segs.items():
+                    edges, pts, boxes = fast_mark_geometry(shape, faces)
+                    self.cache.setdefault(shape, {})[faces] = (edges, pts, boxes)
+                    for kind, lines in edges.items():
                         groups.setdefault(kind, []).extend(lines)
-                if groups != layer.lines:
+                    if pts:
+                        pins.extend(pts)
+                    if boxes:
+                        box_lists.append(boxes)
+                pins_tuple = tuple(pins)
+                group_boxes = _merge_group_boxes(box_lists, self.selected_tokens)
+                if groups != layer.lines or pins_tuple != layer.pins or group_boxes != layer.groups:
                     layer.lines = groups
+                    layer.pins = pins_tuple
+                    layer.groups = group_boxes
                     changed = True
-            if not layer.lines:
+            if not layer.lines and not layer.pins and not layer.groups:
                 if layer.isVisible():
                     layer.hide()
                 continue
@@ -342,10 +499,12 @@ class _Service:
         self.scan_after = 0
         for view in self.views.values():
             view.shapes = None
-        if self.timer.isActive() and self.timer.interval() > 40:
+        if self.views:
+            QtCore.QTimer.singleShot(0, self.tick)
+        elif self.timer.isActive() and self.timer.interval() > 40:
             self.timer.start(40)
 
-    def _lines(self, shape, faces, coords_only=False):
+    def _marks(self, shape, faces, coords_only=False):
         if shape in self.nodes and not self.nodes[shape][0].isValid():
             self._forget(shape)
         if shape not in self.nodes:
@@ -356,8 +515,8 @@ class _Service:
             self.nodes[shape] = (om.MObjectHandle(node), om.MNodeMessage.addNodeDirtyCallback(node, dirty))
         cached = self.cache.setdefault(shape, {})
         if faces not in cached:
-            cached[faces] = (fast_edge_segments(shape, faces) if coords_only
-                             else edge_segments(shape, faces, coords_only=False))
+            cached[faces] = (fast_mark_geometry(shape, faces) if coords_only
+                             else mark_geometry(shape, faces, coords_only=False))
         return cached[faces]
 
     def tick(self):
@@ -410,11 +569,23 @@ class _Service:
             changed = False
             if view.shapes != shapes or any(shape in dirty or shape not in self.cache for shape, _ in shapes):
                 groups = {}
+                pins = []
+                box_lists = []
                 for shape, faces in shapes:
-                    for kind, lines in self._lines(shape, faces, coords_only=shape in dirty).items():
+                    edges, pts, boxes = self._marks(shape, faces, coords_only=shape in dirty)
+                    for kind, lines in edges.items():
                         groups.setdefault(kind, []).extend(lines)
-                if groups != layer.lines:
+                    if pts:
+                        pins.extend(pts)
+                    if boxes:
+                        box_lists.append(boxes)
+                pins_tuple = tuple(pins)
+                self.selected_tokens = self._selected_tokens_for(shapes) if box_lists else frozenset()
+                group_boxes = _merge_group_boxes(box_lists, self.selected_tokens)
+                if groups != layer.lines or pins_tuple != layer.pins or group_boxes != layer.groups:
                     layer.lines = groups
+                    layer.pins = pins_tuple
+                    layer.groups = group_boxes
                     changed = True
                 view.shapes = shapes
             if view.context is None and not self.registered and cmds.getPanel(withFocus=True) == editor:
@@ -423,7 +594,7 @@ class _Service:
                 self.registered = True
             if self.registered and view.context is None:
                 view.bind()
-            if not layer.lines:
+            if not layer.lines and not layer.pins and not layer.groups:
                 layer.hide()
                 continue
             bounds = view.bounds()

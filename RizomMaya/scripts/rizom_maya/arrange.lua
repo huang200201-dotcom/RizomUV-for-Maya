@@ -19,17 +19,42 @@ local function faces_of(id)
     return ZomGet("Lib.Mesh.Islands." .. id .. ".PolyIDs")
 end
 
+local GROUP_BEHAVIORS = {
+    box = "Free",
+    rigid = "LockedContent",
+    strongbox = "LockedContent",
+    locked_frame = "LockedFrame",
+    stack = "Stack",
+}
+
 function M.restore_groups(q, task, mapped)
     local by_island = {}
-    if not next(q.groups) then return by_island end
+    local has_groups = q.groups and next(q.groups) ~= nil
+    local has_locks = q.locks and #q.locks > 0
+    if not has_groups and not has_locks then return by_island end
     local map = face_islands()
-    for token, faces in pairs(q.groups) do
-        local ids = mapped(faces,map)
-        if #ids > 1 then
-            task("IslandGroups",{Mode="DefineGroup",NewName="Maya_"..token,IslandIDs=ids,
-                                 Properties={Pack={Behavior="Stack"}}})
-            for _, id in ipairs(ids) do by_island[id] = token end
+    local locked_ids = has_locks and mapped(q.locks, map) or {}
+    local locked_set = as_set(locked_ids)
+    if has_groups then
+        local modes = q.group_modes or {}
+        for token, faces in pairs(q.groups) do
+            local ids = mapped(faces, map)
+            if #ids > 1 then
+                local all_locked = #locked_ids > 0
+                if all_locked then
+                    for _, id in ipairs(ids) do
+                        if not locked_set[id] then all_locked = false; break end
+                    end
+                end
+                local behavior = all_locked and "Locked" or (GROUP_BEHAVIORS[modes[token]] or "Stack")
+                task("IslandGroups", {Mode="DefineGroup", NewName="Maya_"..token, IslandIDs=ids,
+                                      Properties={Pack={Behavior=behavior}}})
+                for _, id in ipairs(ids) do by_island[id] = token end
+            end
         end
+    end
+    if #locked_ids > 0 then
+        task("IslandProperties", {IslandIDs=locked_ids, Properties={Pack={Locked=true}}})
     end
     return by_island
 end

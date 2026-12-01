@@ -4,14 +4,14 @@ local function task(name, args)
     if type(r) == "table" then
         if r.Error then error(name .. ": " .. tostring(r.Error.Msg or r.Error.Code)) end
         if r.BijectionFailedIslandIDs and #r.BijectionFailedIslandIDs > 0 then
-            error(name .. ": could not unfold " .. #r.BijectionFailedIslandIDs .. " island(s)")
+            error(name .. ": 有 " .. #r.BijectionFailedIslandIDs .. " 个 UV 壳无法展开，请补充切缝后重试。")
         end
     end
     return r
 end
 
 local function select_ids(prim, ids)
-    assert(#ids > 0, "Empty " .. prim .. " selection")
+    assert(#ids > 0, "选区为空，请重新选择需要处理的组件。")
     task("Select", {PrimType=prim, WorkingSet="Visible", ResetBefore=true, Select=true,
                     List=true, EdgesAsPolyEdgeIDs=prim=="Edge", IDs=ids})
 end
@@ -19,7 +19,7 @@ end
 local function mapped(list, indices)
     local out, seen = {}, {}
     for _,i in ipairs(list) do
-        local id = assert(indices[i+1], "Face corner index mismatch")
+        local id = assert(indices[i+1], "面角索引不匹配。")
         if not seen[id] then out[#out+1] = id; seen[id] = true end
     end
     return out
@@ -38,7 +38,7 @@ end
 local function check_digest(expected, arr, label)
     local n, s1, s2 = digest(arr)
     assert(n == expected[1] and s1 == expected[2] and s2 == expected[3],
-           "Native " .. label .. " differs from Maya")
+           "模型拓扑与 Maya 不一致（" .. label .. "）。")
 end
 
 local function same_array(a, b)
@@ -51,7 +51,7 @@ end
 
 local function save_compact_uv(output, force_topo, state)
     local d = task("Save", {Data={}}).Data
-    local coords = assert(d.CoordsUVW, "RizomUV did not return CoordsUVW")
+    local coords = assert(d.CoordsUVW, "RizomUV 未返回有效的 UV 坐标。")
     local n_coords = #coords
     local n_uv = math.floor(n_coords / 3)
     local puv = d.PolyUVWIDs
@@ -304,16 +304,32 @@ return function(q, input, output, arrangement)
         task(action,args)
     end
     local function pack(whole, selection)
+        local has_groups = next(groups) ~= nil
+        local isolated = false
         if whole then
             task("IslandGroups",{Mode="SetMultiTileLayout",GroupPath="RootGroup",TileColumns=q.columns,TileRows=q.rows})
-            task("IslandGroups",{Mode="DistributeInTilesEvenly",GroupPath="RootGroup",WorkingSet="Visible"})
+            task("IslandGroups",{Mode="DistributeInTilesEvenly",GroupPath="RootGroup",WorkingSet="Visible",UseIslandLocks=true})
         else
-            assert(q.columns==1 and q.rows==1, "Partial packing supports one tile; select the complete meshes for UDIM distribution")
+            assert(q.columns==1 and q.rows==1, "局部排布仅支持单个图块，多图块 UDIM 排布请选择整个模型。")
             select_ids("Island",selection or islands)
+            if has_groups then
+                task("Hide",{PrimType="Island",Isolate=true,UseSelection=true})
+                isolated = true
+                task("IslandGroups",{Mode="SetMultiTileLayout",GroupPath="RootGroup",TileColumns=1,TileRows=1})
+                task("IslandGroups",{Mode="DistributeInTilesEvenly",GroupPath="RootGroup",WorkingSet="Visible",UseIslandLocks=true})
+            end
         end
-        task("Pack",{RootGroup="RootGroup", WorkingSet=whole and "Visible" or "Visible&Selected",
-                     Translate=true, LayoutScalingMode=whole and 2 or 0, MapResolution=q.resolution,
-                     MarginSize=q.margin/q.resolution, PaddingSize=q.spacing/q.resolution})
+        local ok, err = pcall(task, "Pack", {
+            RootGroup="RootGroup", WorkingSet=(whole or isolated) and "Visible" or "Visible&Selected",
+            Translate=true, LayoutScalingMode=whole and 2 or 0,
+            RecursionDepth=has_groups and 2 or 1,
+            MapResolution=q.resolution,
+            MarginSize=q.margin/q.resolution, PaddingSize=q.spacing/q.resolution,
+        })
+        if isolated then
+            pcall(task, "Hide", {PrimType="Island", Show=true, UseAll=true})
+        end
+        if not ok then error(err, 0) end
     end
     if not reuse and not from_xyz then
         for _,kind in ipairs({"EdgeH","EdgeV","EdgeA"}) do
@@ -330,7 +346,7 @@ return function(q, input, output, arrangement)
         for _,id in ipairs(islands) do
             local path = "Lib.Mesh.Islands." .. id
             local xyz,uv = ZomEval(path..".GetAreaXYZ"), ZomEval(path..".GetAreaUVW")
-            assert(xyz>0 and uv>0,"Island has zero area")
+            assert(xyz>0 and uv>0,"存在面积为零的 UV 壳，无法计算纹素密度。")
             a3,a2 = a3+xyz,a2+uv
             if mode=="density" then
                 local ratio = q.density/(q.resolution*math.sqrt(uv/xyz))
@@ -426,7 +442,7 @@ return function(q, input, output, arrangement)
         local c,s = math.cos(angle),math.sin(angle)
         task("Deform",{PrimType=prim,WorkingSet=prim=="Island" and "Visible&Selected" or "Visible",
                        CenterMode="BBox",Transform={c,-s,0, s,c,0, 0,0,1}})
-    else error("Unknown action: " .. tostring(mode)) end
+    else error("未知操作：" .. tostring(mode)) end
     save_compact_uv(output, q.force_topo == true or not reuse, _state)
     return response
 end

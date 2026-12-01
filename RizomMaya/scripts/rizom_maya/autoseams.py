@@ -1,12 +1,12 @@
 """Auto Seams toolbar and parameters of the installed RizomUV selection solver."""
 
 TOOLS = (
-    ("pelt", "Hierarchical Pelt", "沿骨架末端生成接缝，可分别切开主干、分支和叶端。", (7,9)),
-    ("mosaic", "Mosaic", "按曲面可展开程度分岛，或指定每个输入壳的分块数。", (5,9)),
-    ("sharp", "Sharp Edges", "按相邻面的法线夹角选缝。", (8,10)),
-    ("box", "Box", "使用虚拟盒的十二组棱方向寻找接缝。", (6,11)),
-    ("gaps", "Link Gaps", "用边路径连接开口和孔洞的边界。", (3,8)),
-    ("handles", "Cut Handles", "在环形把手等有洞贯穿的结构上寻找切缝。", (0,11)),
+    ("pelt", "层级剥皮", "沿骨架末端生成接缝，可分别切开主干、分支和叶端。", (7,9)),
+    ("mosaic", "马赛克分块", "按曲面可展开程度分岛，或指定每个输入壳的分块数。", (5,9)),
+    ("sharp", "锐边切缝", "按相邻面的法线夹角选缝。", (8,10)),
+    ("box", "盒式切缝", "使用虚拟盒的十二组棱方向寻找接缝。", (6,11)),
+    ("gaps", "连接开口", "用边路径连接开口和孔洞的边界。", (3,8)),
+    ("handles", "切开环柄", "在环形把手等有洞贯穿的结构上寻找切缝。", (0,11)),
 )
 ACTIONS = {
     "seam_select": ("选择切缝边", "只在 Maya 中选中算法找到的边，可先检查或手动修剪选区。"),
@@ -17,7 +17,7 @@ CELLS = {"seam_"+key:cell for key, _, _, cell in TOOLS}
 CELLS.update(seam_select=(6,12), seam_unfold=(7,12), seam_pack=(8,12))
 BOX_EDGES = ("XPYP","XPZP","XPYM","XPZM","YPZP","YMZP",
              "YMZM","YPZM","XMYP","XMZP","XMYM","XMZM")
-FORCE_PRESETS = (("Low",.25),("Normal",.5),("High",.75),("Very High",.90),("Extreme",1.0))
+FORCE_PRESETS = (("低",.25),("标准",.5),("高",.75),("很高",.90),("极高",1.0))
 
 DEFAULTS = dict(
     seam_tool="pelt", seam_open=True, seam_trunk=False, seam_branch=False, seam_leaf=False,

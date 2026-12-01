@@ -30,7 +30,7 @@ def _menu():
 
 def initializePlugin(plugin):
     from rizom_maya.host import WriteCommand
-    fn = om.MFnPlugin(plugin,"RizomMaya","1.3.9","Any")
+    fn = om.MFnPlugin(plugin,"RizomMaya","1.4.0","Any")
     fn.registerCommand("rizomUVPanel",PanelCommand)
     fn.registerCommand("rizomUVWrite",WriteCommand)
     if not cmds.about(batch=True):

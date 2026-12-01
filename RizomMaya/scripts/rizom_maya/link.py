@@ -82,7 +82,10 @@ def _marks_key(request):
 
 
 def _groups_key(request):
-    return tuple(sorted((k, tuple(v)) for k, v in (request.get("groups") or {}).items()))
+    g = tuple(sorted((k, tuple(v)) for k, v in (request.get("groups") or {}).items()))
+    m = tuple(sorted((request.get("group_modes") or {}).items()))
+    l = tuple(request.get("locks") or ())
+    return g, m, l
 
 
 @dataclass
@@ -302,7 +305,8 @@ end
             and st.groups_key == g_key
         )
         exact_hit = can_reuse and st.uv_coords_key == uv_coords_key
-        sync_uv = can_reuse and not exact_hit and st.uv_maps is not None and st.total_rz_uvs > 0
+        has_locked_frame = "locked_frame" in (request.get("group_modes") or {}).values()
+        sync_uv = can_reuse and not exact_hit and not has_locked_frame and st.uv_maps is not None and st.total_rz_uvs > 0
 
         if exact_hit:
             req["reuse_mesh"] = True
