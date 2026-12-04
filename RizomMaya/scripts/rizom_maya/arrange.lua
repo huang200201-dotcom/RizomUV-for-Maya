@@ -47,14 +47,22 @@ function M.restore_groups(q, task, mapped)
                     end
                 end
                 local behavior = all_locked and "Locked" or (GROUP_BEHAVIORS[modes[token]] or "Stack")
-                task("IslandGroups", {Mode="DefineGroup", NewName="Maya_"..token, IslandIDs=ids,
-                                      Properties={Pack={Behavior=behavior}}})
+                local ok_def = pcall(task, "IslandGroups", {Mode="DefineGroup", NewName="Maya_"..token, IslandIDs=ids,
+                                                            Properties={Pack={Behavior=behavior}}})
+                if not ok_def then
+                    local fallback = (modes[token] == "box") and "Free" or "Stack"
+                    local ok_fb = pcall(task, "IslandGroups", {Mode="DefineGroup", NewName="Maya_"..token, IslandIDs=ids,
+                                                               Properties={Pack={Behavior=fallback}}})
+                    if not ok_fb then
+                        task("IslandGroups", {Mode="DefineGroup", NewName="Maya_"..token, IslandIDs=ids})
+                    end
+                end
                 for _, id in ipairs(ids) do by_island[id] = token end
             end
         end
     end
-    if #locked_ids > 0 then
-        task("IslandProperties", {IslandIDs=locked_ids, Properties={Pack={Locked=true}}})
+    if #locked_ids > 0 and _G.ZomIslandProperties then
+        pcall(task, "IslandProperties", {IslandIDs=locked_ids, Properties={Pack={Locked=true}}})
     end
     return by_island
 end

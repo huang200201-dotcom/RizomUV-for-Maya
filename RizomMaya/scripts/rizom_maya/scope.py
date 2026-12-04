@@ -1339,7 +1339,8 @@ def request(targets, mode, settings, anchor=None):
                   mode == "topo_select" or mode in ("unfold","optimize") and not data["full"])
     need_shells = (mode in autoseams.ACTIONS and not data["seam_reset"] or mode in ar.TOPO or
                    mode in ar.SYMMETRY or mode in ("sample","density") or
-                   mode == "pack" and not data["full"] or mode in ARRANGE_OPS and as_islands)
+                   mode in ("pack","unfold","optimize") and not data["full"] or
+                   mode in ARRANGE_OPS and as_islands)
     send_edges = mode in EDGE_OPS | LINE_OPS or (mode in ARRANGE_OPS or mode == "topo_select") and data["primitive"] == "Edge"
     send_polys = mode in GRID_OPS or (mode in ARRANGE_OPS or mode == "topo_select") and data["primitive"] == "Polygon"
     indexed = (mode in autoseams.ACTIONS or need_verts or need_shells or send_edges or send_polys or

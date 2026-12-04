@@ -102,9 +102,9 @@ class _SessionState:
 class Link:
     def __init__(self, executable, on_signal=None):
         exe = Path(executable)
-        if not exe.is_file() or exe.name.lower() != "rizomuv.exe":
-            raise ValueError("请在设置中选择已安装的 rizomuv.exe。")
-        self.temp = tempfile.TemporaryDirectory(prefix="MayaRizomLink_")
+        if not engine.is_rizom_executable(exe):
+            raise ValueError("请在设置中选择已安装的 RizomUV 可执行文件（如 rizomuv.exe）。")
+        self.temp = engine.ascii_temp_dir("MayaRizomLink_")
         self.directory = Path(self.temp.name).resolve()
         self.watch = self.directory / "link.lua"
         self.native = self.directory / "commands.lua"

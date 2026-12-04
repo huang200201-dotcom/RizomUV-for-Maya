@@ -48,7 +48,7 @@ class BackgroundWindow:
         if "rizomuv" not in title.value.lower():
             klass = ctypes.create_unicode_buffer(80)
             self.user.GetClassNameW(hwnd, klass, len(klass))
-            if title.value.strip() or klass.value != "wxWindowNR":
+            if title.value.strip() or klass.value not in ("wxWindowNR", "Qt5QWindowIcon", "Qt6QWindowIcon"):
                 return True
         self.handle = hwnd
         return False

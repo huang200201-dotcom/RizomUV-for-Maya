@@ -665,7 +665,7 @@ class Panel(Palette):
         path.setMinimumWidth(205)
         path_row.addWidget(path, 1)
         def browse():
-            files = cmds.fileDialog2(fileMode=1, fileFilter="RizomUV (rizomuv.exe)", caption="选择本机 RizomUV")
+            files = cmds.fileDialog2(fileMode=1, fileFilter="RizomUV (*rizomuv*.exe);;可执行文件 (*.exe)", caption="选择本机 RizomUV")
             if files:
                 path.setText(files[0])
         path_row.addWidget(button("浏览", "选择本机 rizomuv.exe", browse))
@@ -700,8 +700,8 @@ class Panel(Palette):
         form.addRow(buttons)
         if dialog.exec_():
             exe = path.text().strip().strip('"')
-            if exe and (not Path(exe).is_file() or Path(exe).name.lower() != "rizomuv.exe"):
-                self.status("设置未保存。请选择已安装的 rizomuv.exe。", error=True)
+            if exe and not engine.is_rizom_executable(exe):
+                self.status("设置未保存。请选择已安装的 RizomUV 可执行文件（如 rizomuv.exe）。", error=True)
                 return
             exe = exe or engine.default_executable()
             path_changed = exe != self.executable

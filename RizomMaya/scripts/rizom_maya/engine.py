@@ -1,9 +1,71 @@
 """Run a 2022.1-compatible RizomUV job and read its OBJ face-corner UVs."""
 
+import ctypes
 import math
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+
+
+def is_rizom_executable(path):
+    """Accept rizomuv.exe as well as versioned variants like RizomUV_VS.exe / RizomUV_RS.exe."""
+    if not path:
+        return False
+    p = Path(path)
+    return p.is_file() and p.suffix.lower() == ".exe" and "rizomuv" in p.stem.lower()
+
+
+def _is_ascii(text):
+    try:
+        text.encode("ascii")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _short_path(path_str):
+    try:
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(str(path_str), buf, len(buf))
+        if 0 < n < len(buf):
+            return buf.value
+    except (AttributeError, OSError):
+        pass
+    return str(path_str)
+
+
+def ascii_temp_dir(prefix):
+    """Create a TemporaryDirectory at an ASCII-only path so RizomUV's ANSI Lua io.open always works."""
+    base = tempfile.gettempdir()
+    if _is_ascii(base):
+        return tempfile.TemporaryDirectory(prefix=prefix)
+    short = _short_path(base)
+    if _is_ascii(short) and Path(short).is_dir():
+        return tempfile.TemporaryDirectory(prefix=prefix, dir=short)
+    for env_key, fallback in (("PUBLIC", r"C:\Users\Public"), ("ProgramData", r"C:\ProgramData")):
+        root = Path(os.environ.get(env_key) or fallback) / "MayaRizomTemp"
+        if _is_ascii(str(root)):
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                return tempfile.TemporaryDirectory(prefix=prefix, dir=str(root))
+            except OSError:
+                continue
+    return tempfile.TemporaryDirectory(prefix=prefix)
+
+
+def _exe_in_dir(folder):
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    for name in ("rizomuv.exe", "RizomUV_VS.exe", "RizomUV_RS.exe"):
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    for candidate in sorted(folder.glob("*rizomuv*.exe")):
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def default_executable():
@@ -19,14 +81,39 @@ def default_executable():
                         try:
                             with winreg.OpenKey(root, winreg.EnumKey(root, index)) as key:
                                 name = winreg.QueryValueEx(key, "DisplayName")[0]
-                                if "rizomuv" in name.lower():
-                                    path = Path(winreg.QueryValueEx(key, "InstallLocation")[0]) / "rizomuv.exe"
-                                    if path.is_file():
-                                        candidates.append((name, str(path)))
+                                if "rizomuv" not in name.lower():
+                                    continue
+                                found = None
+                                try:
+                                    loc = winreg.QueryValueEx(key, "InstallLocation")[0]
+                                    if loc:
+                                        found = _exe_in_dir(loc)
+                                except OSError:
+                                    pass
+                                if found is None:
+                                    try:
+                                        icon = str(winreg.QueryValueEx(key, "DisplayIcon")[0]).split(",", 1)[0].strip().strip('"')
+                                        if is_rizom_executable(icon):
+                                            found = Path(icon)
+                                    except OSError:
+                                        pass
+                                if found is not None:
+                                    candidates.append((name, str(found)))
                         except OSError:
                             continue
             except OSError:
                 continue
+    if not candidates:
+        for env_key in ("ProgramFiles", "ProgramFiles(x86)"):
+            root = os.environ.get(env_key)
+            if not root:
+                continue
+            lab = Path(root) / "Rizom Lab"
+            if lab.is_dir():
+                for child in sorted(lab.iterdir()):
+                    found = _exe_in_dir(child)
+                    if found is not None:
+                        candidates.append((child.name, str(found)))
     return max(candidates)[1] if candidates else ""
 
 
@@ -320,16 +407,16 @@ ZomQuit()
 class Job:
     def __init__(self, executable, meshes, mode, selected_edges=(), angle=55, iterations=2,
                  pack_after=True, resolution=2048, padding=4, macro=None, columns=1, rows=1):
+        if not is_rizom_executable(executable):
+            raise ValueError("请选择已安装的 RizomUV 可执行文件（如 rizomuv.exe）。")
         executable = Path(executable)
-        if not executable.is_file() or executable.name.lower() != "rizomuv.exe":
-            raise ValueError("请选择已安装的 rizomuv.exe。")
         if not (0 <= angle <= 180 and 0 <= iterations <= 1000 and 0 <= padding < resolution / 2
                 and 1 <= columns <= 10 and 1 <= rows <= 100):
             raise ValueError("请检查角度、迭代次数和像素间距。")
         use_uv = mode not in ("sharp", "mosaic")
         if use_uv and any(len(f) != len(u) for m in meshes for f, u in zip(m.faces, m.uv_faces)):
-            raise ValueError("当前 UV 集含未映射的面。请先用锐边或 Mosaic 自动展开。")
-        self._temp = tempfile.TemporaryDirectory(prefix="MayaRizom_")
+            raise ValueError("当前 UV 集含未映射的面。请先用锐边或马赛克自动展开。")
+        self._temp = ascii_temp_dir("MayaRizom_")
         self.directory = Path(self._temp.name).resolve()
         self.process = None
         try:

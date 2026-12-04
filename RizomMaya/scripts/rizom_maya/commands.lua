@@ -1,6 +1,8 @@
 -- Executed by the installed RizomUV. Lua array positions are 1-based, native IDs are 0-based.
 local function task(name, args)
-    local r = assert(_G["Zom" .. name], name)(args)
+    local fn = assert(_G["Zom" .. name], "缺少 RizomUV 命令: Zom" .. name)
+    local ok, r = pcall(fn, args)
+    if not ok then error("Zom" .. name .. ": " .. tostring(r), 0) end
     if type(r) == "table" then
         if r.Error then error(name .. ": " .. tostring(r.Error.Msg or r.Error.Code)) end
         if r.BijectionFailedIslandIDs and #r.BijectionFailedIslandIDs > 0 then
@@ -245,7 +247,10 @@ end
 local constraints = {edge_h="EdgeH", edge_v="EdgeV", edge_a="EdgeA", edge_clear="UnConstrainEdge",
                      pin="Pin", unpin="UnPin", unpin_all="UnPin"}
 local rotations = {left=90, right=-90, half=180}
-local _state = {puv=nil, coords_n=0, groups={}, sizes=nil, uncut=nil}
+local _state = {
+    puv=nil, coords_n=0, groups={}, sizes=nil, uncut=nil,
+    solve_mode=nil, pack_no_res=false, pack_no_rec=false, dist_no_locks=false, reweld_fixed=false,
+}
 
 return function(q, input, output, arrangement)
     local mode = q.mode
@@ -296,19 +301,117 @@ return function(q, input, output, arrangement)
         select_ids(prim, ids)
         task("Constrain",{PrimType=prim, WorkingSet="Visible", Mode=how})
     end
-    local function solve(action,whole)
-        local prim = whole and "Island" or "Vertex"
-        if not whole then select_ids(prim,verts) end
-        local args = {PrimType=prim, WorkingSet="Visible", Iterations=q.iterations, ProcessSelection=not whole}
+    local function _is_param_error(err)
+        local s = tostring(err)
+        return s:find("line number", 1, true) ~= nil
+            or s:find("ProcessSelection", 1, true) ~= nil
+            or s:find("not recognized", 1, true) ~= nil
+            or s:find("parameter", 1, true) ~= nil
+    end
+    local function solve(action, whole)
+        local args = {PrimType=whole and "Island" or "Vertex", WorkingSet="Visible", Iterations=q.iterations}
         if #q.pins>0 and not from_xyz then args.PinMapName="Pin" end
-        task(action,args)
+        if whole then
+            task(action, args)
+            return
+        end
+        select_ids("Vertex", verts)
+        -- RizomUV 2022.1 requires ProcessSelection=true for partial vertex solve;
+        -- RizomUV 2023/2024/2025+ removed ProcessSelection and uses WorkingSet="Visible&Selected" or IDs.
+        local mode_hint = _state.solve_mode
+        if mode_hint == "process_sel" or mode_hint == nil then
+            args.ProcessSelection = true
+            local ok, err = pcall(task, action, args)
+            if ok then
+                _state.solve_mode = "process_sel"
+                return
+            end
+            args.ProcessSelection = nil
+            if mode_hint == "process_sel" or not _is_param_error(err) then
+                error(err, 0)
+            end
+        end
+        if mode_hint == "ws_vert" or mode_hint == nil then
+            args.PrimType = "Vertex"
+            args.WorkingSet = "Visible&Selected"
+            local ok, err = pcall(task, action, args)
+            if ok then
+                _state.solve_mode = "ws_vert"
+                return
+            end
+            if mode_hint == "ws_vert" or not _is_param_error(err) then
+                error(err, 0)
+            end
+        end
+        if mode_hint == "ids_vert" or mode_hint == nil then
+            args.PrimType = "Vertex"
+            args.WorkingSet = "Visible"
+            args.IDs = verts
+            local ok, err = pcall(task, action, args)
+            if ok then
+                _state.solve_mode = "ids_vert"
+                return
+            end
+            args.IDs = nil
+            if mode_hint == "ids_vert" or not _is_param_error(err) then
+                error(err, 0)
+            end
+        end
+        if #islands > 0 then
+            select_ids("Island", islands)
+            args.PrimType = "Island"
+            args.WorkingSet = "Visible&Selected"
+        else
+            args.PrimType = "Island"
+            args.WorkingSet = "Visible"
+        end
+        task(action, args)
+        _state.solve_mode = "ws_island"
+    end
+    local function distribute_tiles()
+        local args = {Mode="DistributeInTilesEvenly", GroupPath="RootGroup", WorkingSet="Visible"}
+        if not _state.dist_no_locks then
+            args.UseIslandLocks = true
+            local ok, err = pcall(task, "IslandGroups", args)
+            if ok then return end
+            if not _is_param_error(err) then error(err, 0) end
+            _state.dist_no_locks = true
+            args.UseIslandLocks = nil
+        end
+        task("IslandGroups", args)
+    end
+    local function run_pack(whole, isolated, has_groups)
+        local args = {
+            RootGroup="RootGroup", WorkingSet=(whole or isolated) and "Visible" or "Visible&Selected",
+            Translate=true, LayoutScalingMode=whole and 2 or 0,
+            MarginSize=q.margin/q.resolution, PaddingSize=q.spacing/q.resolution,
+        }
+        if not _state.pack_no_rec then args.RecursionDepth = has_groups and 2 or 1 end
+        if not _state.pack_no_res then args.MapResolution = q.resolution end
+        local ok, err = pcall(task, "Pack", args)
+        if ok then return end
+        if not _is_param_error(err) then error(err, 0) end
+        if args.MapResolution ~= nil then
+            args.MapResolution = nil
+            local ok2, err2 = pcall(task, "Pack", args)
+            if ok2 then _state.pack_no_res = true; return end
+            if not _is_param_error(err2) then error(err2, 0) end
+            err = err2
+        end
+        if args.RecursionDepth ~= nil then
+            args.RecursionDepth = nil
+            local ok3, err3 = pcall(task, "Pack", args)
+            if ok3 then _state.pack_no_rec = true; return end
+            error(err3, 0)
+        end
+        error(err, 0)
     end
     local function pack(whole, selection)
         local has_groups = next(groups) ~= nil
         local isolated = false
         if whole then
             task("IslandGroups",{Mode="SetMultiTileLayout",GroupPath="RootGroup",TileColumns=q.columns,TileRows=q.rows})
-            task("IslandGroups",{Mode="DistributeInTilesEvenly",GroupPath="RootGroup",WorkingSet="Visible",UseIslandLocks=true})
+            distribute_tiles()
         else
             assert(q.columns==1 and q.rows==1, "局部排布仅支持单个图块，多图块 UDIM 排布请选择整个模型。")
             select_ids("Island",selection or islands)
@@ -316,16 +419,10 @@ return function(q, input, output, arrangement)
                 task("Hide",{PrimType="Island",Isolate=true,UseSelection=true})
                 isolated = true
                 task("IslandGroups",{Mode="SetMultiTileLayout",GroupPath="RootGroup",TileColumns=1,TileRows=1})
-                task("IslandGroups",{Mode="DistributeInTilesEvenly",GroupPath="RootGroup",WorkingSet="Visible",UseIslandLocks=true})
+                distribute_tiles()
             end
         end
-        local ok, err = pcall(task, "Pack", {
-            RootGroup="RootGroup", WorkingSet=(whole or isolated) and "Visible" or "Visible&Selected",
-            Translate=true, LayoutScalingMode=whole and 2 or 0,
-            RecursionDepth=has_groups and 2 or 1,
-            MapResolution=q.resolution,
-            MarginSize=q.margin/q.resolution, PaddingSize=q.spacing/q.resolution,
-        })
+        local ok, err = pcall(run_pack, whole, isolated, has_groups)
         if isolated then
             pcall(task, "Hide", {PrimType="Island", Show=true, UseAll=true})
         end
@@ -394,8 +491,20 @@ return function(q, input, output, arrangement)
             select_ids("Island",islands)
             task("Hide",{PrimType="Island",Isolate=true,UseSelection=true})
         end
-        local pick=task("Select",{PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,
-                                  Auto=q.auto_options})
+        if _state.reweld_fixed and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
+            q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
+            q.auto_options.ReWeld.LenghtMax = nil
+        end
+        local ok_pick, pick = pcall(task, "Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,
+                                                     Auto=q.auto_options})
+        if not ok_pick and _is_param_error(pick) and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
+            q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
+            q.auto_options.ReWeld.LenghtMax = nil
+            pick = task("Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,Auto=q.auto_options})
+            _state.reweld_fixed = true
+        elseif not ok_pick then
+            error(pick, 0)
+        end
         local selected=ZomGet("Lib.Mesh.SelectedPolyEdgeIDs")
         if mode=="seam_select" then
             if not q.full then task("Hide",{PrimType="Island",Show=true,UseAll=true}) end
