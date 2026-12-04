@@ -249,7 +249,7 @@ local constraints = {edge_h="EdgeH", edge_v="EdgeV", edge_a="EdgeA", edge_clear=
 local rotations = {left=90, right=-90, half=180}
 local _state = {
     puv=nil, coords_n=0, groups={}, sizes=nil, uncut=nil,
-    solve_mode=nil, pack_no_res=false, pack_no_rec=false, dist_no_locks=false, reweld_fixed=false,
+    pack_no_res=false, pack_no_rec=false, dist_no_locks=false, reweld_fixed=false,
 }
 
 return function(q, input, output, arrangement)
@@ -309,64 +309,62 @@ return function(q, input, output, arrangement)
             or s:find("parameter", 1, true) ~= nil
     end
     local function solve(action, whole)
-        local args = {PrimType=whole and "Island" or "Vertex", WorkingSet="Visible", Iterations=q.iterations}
-        if #q.pins>0 and not from_xyz then args.PinMapName="Pin" end
+        local args = {PrimType="Island", WorkingSet="Visible", Iterations=q.iterations}
+        local has_user_pins = #q.pins > 0 and not from_xyz
+        if has_user_pins then args.PinMapName = "Pin" end
         if whole then
             task(action, args)
             return
         end
-        select_ids("Vertex", verts)
-        -- RizomUV 2022.1 requires ProcessSelection=true for partial vertex solve;
-        -- RizomUV 2023/2024/2025+ removed ProcessSelection and uses WorkingSet="Visible&Selected" or IDs.
-        local mode_hint = _state.solve_mode
-        if mode_hint == "process_sel" or mode_hint == nil then
-            args.ProcessSelection = true
-            local ok, err = pcall(task, action, args)
-            if ok then
-                _state.solve_mode = "process_sel"
-                return
+        -- Universal partial solve (compatible with RizomUV 2022.1 through 2025+ without ProcessSelection):
+        -- select the touched island(s) and temporarily pin unselected vertices for sub-shell selections.
+        local target_islands = islands
+        if #target_islands == 0 then
+            task(action, args)
+            return
+        end
+        local temp_pins = {}
+        if not q.complete_shells and #verts > 0 then
+            local face_isl = ZomGet("Lib.Mesh.PolyIDToIslandIDs")
+            local sizes = _state.sizes
+            if not sizes then
+                sizes = ZomGet("Lib.Mesh.PolygonSizes")
+                _state.sizes = sizes
             end
-            args.ProcessSelection = nil
-            if mode_hint == "process_sel" or not _is_param_error(err) then
-                error(err, 0)
+            local pverts = (#native > 0) and native or ZomGet("Lib.Mesh.PolygonVertIDs")
+            local isl_set, sel_set, pin_set = {}, {}, {}
+            for _, id in ipairs(target_islands) do isl_set[id] = true end
+            for _, v in ipairs(verts) do sel_set[v] = true end
+            if has_user_pins then
+                for _, v in ipairs(mapped(q.pins, pverts)) do pin_set[v] = true end
+            end
+            local seen_tp = {}
+            local off = 0
+            for f = 1, #sizes do
+                local n = sizes[f]
+                if isl_set[face_isl[f]] then
+                    for k = 1, n do
+                        local v = pverts[off + k]
+                        if not sel_set[v] and not pin_set[v] and not seen_tp[v] then
+                            seen_tp[v] = true
+                            temp_pins[#temp_pins + 1] = v
+                        end
+                    end
+                end
+                off = off + n
             end
         end
-        if mode_hint == "ws_vert" or mode_hint == nil then
-            args.PrimType = "Vertex"
-            args.WorkingSet = "Visible&Selected"
-            local ok, err = pcall(task, action, args)
-            if ok then
-                _state.solve_mode = "ws_vert"
-                return
-            end
-            if mode_hint == "ws_vert" or not _is_param_error(err) then
-                error(err, 0)
-            end
+        if #temp_pins > 0 then
+            constrain("Vertex", temp_pins, "Pin")
+            args.PinMapName = "Pin"
         end
-        if mode_hint == "ids_vert" or mode_hint == nil then
-            args.PrimType = "Vertex"
-            args.WorkingSet = "Visible"
-            args.IDs = verts
-            local ok, err = pcall(task, action, args)
-            if ok then
-                _state.solve_mode = "ids_vert"
-                return
-            end
-            args.IDs = nil
-            if mode_hint == "ids_vert" or not _is_param_error(err) then
-                error(err, 0)
-            end
+        select_ids("Island", target_islands)
+        args.WorkingSet = "Visible&Selected"
+        local ok, err = pcall(task, action, args)
+        if #temp_pins > 0 then
+            pcall(constrain, "Vertex", temp_pins, "UnPin")
         end
-        if #islands > 0 then
-            select_ids("Island", islands)
-            args.PrimType = "Island"
-            args.WorkingSet = "Visible&Selected"
-        else
-            args.PrimType = "Island"
-            args.WorkingSet = "Visible"
-        end
-        task(action, args)
-        _state.solve_mode = "ws_island"
+        if not ok then error(err, 0) end
     end
     local function distribute_tiles()
         local args = {Mode="DistributeInTilesEvenly", GroupPath="RootGroup", WorkingSet="Visible"}
@@ -487,43 +485,61 @@ return function(q, input, output, arrangement)
                                                          MinValue=0,MaxValue=1,Data=weights}}}})
             end
         end
+        local isolated_auto = false
         if not q.full then
-            select_ids("Island",islands)
-            task("Hide",{PrimType="Island",Isolate=true,UseSelection=true})
+            select_ids("Island", islands)
+            task("Hide", {PrimType="Island", Isolate=true, UseSelection=true})
+            isolated_auto = true
         end
-        if _state.reweld_fixed and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
-            q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
-            q.auto_options.ReWeld.LenghtMax = nil
+        local ok_auto, auto_res = pcall(function()
+            if _state.reweld_fixed and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
+                q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
+                q.auto_options.ReWeld.LenghtMax = nil
+            end
+            local ok_pick, pick = pcall(task, "Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,
+                                                         Auto=q.auto_options})
+            if not ok_pick and _is_param_error(pick) and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
+                q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
+                q.auto_options.ReWeld.LenghtMax = nil
+                pick = task("Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,Auto=q.auto_options})
+                _state.reweld_fixed = true
+            elseif not ok_pick then
+                error(pick, 0)
+            end
+            local selected = ZomGet("Lib.Mesh.SelectedPolyEdgeIDs")
+            if mode == "seam_select" then
+                return "edges|" .. table.concat(selected, ",")
+            end
+            if #selected > 0 then task("Cut", {PrimType="Edge", WorkingSet="Visible"}) end
+            local cached = pick and pick.Auto and pick.Auto.UVW
+            if cached and cached.UVWs and #cached.UVWs > 0 then
+                task("Load", {Data={CoordsUVWPartial=cached}})
+            else
+                local params = q.auto_unfold
+                params.PrimType = "Island"
+                params.WorkingSet = "Visible"
+                if not from_xyz and #q.pins > 0 then params.PinMapName = "Pin" end
+                local ok_u, err_u = pcall(task, "Unfold", params)
+                if not ok_u then
+                    if _is_param_error(err_u) then
+                        local minimal = {PrimType="Island", WorkingSet="Visible", Iterations=q.iterations}
+                        if not from_xyz and #q.pins > 0 then minimal.PinMapName = "Pin" end
+                        task("Unfold", minimal)
+                    else
+                        error(err_u, 0)
+                    end
+                end
+            end
+            return nil
+        end)
+        if isolated_auto then
+            pcall(task, "Hide", {PrimType="Island", Show=true, UseAll=true})
         end
-        local ok_pick, pick = pcall(task, "Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,
-                                                     Auto=q.auto_options})
-        if not ok_pick and _is_param_error(pick) and q.auto_options.ReWeld and q.auto_options.ReWeld.LenghtMax ~= nil then
-            q.auto_options.ReWeld.LengthMax = q.auto_options.ReWeld.LenghtMax
-            q.auto_options.ReWeld.LenghtMax = nil
-            pick = task("Select", {PrimType="Edge",WorkingSet="Visible",ResetBefore=true,Select=true,Auto=q.auto_options})
-            _state.reweld_fixed = true
-        elseif not ok_pick then
-            error(pick, 0)
-        end
-        local selected=ZomGet("Lib.Mesh.SelectedPolyEdgeIDs")
-        if mode=="seam_select" then
-            if not q.full then task("Hide",{PrimType="Island",Show=true,UseAll=true}) end
-            return "edges|"..table.concat(selected,",")
-        end
-        if #selected>0 then task("Cut",{PrimType="Edge",WorkingSet="Visible"}) end
-        local cached=pick and pick.Auto and pick.Auto.UVW
-        if cached and cached.UVWs and #cached.UVWs>0 then
-            task("Load",{Data={CoordsUVWPartial=cached}})
-        else
-            local params=q.auto_unfold
-            params.PrimType="Island"; params.WorkingSet="Visible"
-            if not from_xyz and #q.pins>0 then params.PinMapName="Pin" end
-            task("Unfold",params)
-        end
-        if not q.full then task("Hide",{PrimType="Island",Show=true,UseAll=true}) end
-        if mode=="seam_pack" then
-            local ids=not q.full and mapped(q.seam_faces,ZomGet("Lib.Mesh.PolyIDToIslandIDs")) or nil
-            pack(q.full,ids)
+        if not ok_auto then error(auto_res, 0) end
+        if auto_res ~= nil then return auto_res end
+        if mode == "seam_pack" then
+            local ids = not q.full and mapped(q.seam_faces, ZomGet("Lib.Mesh.PolyIDToIslandIDs")) or nil
+            pack(q.full, ids)
         end
     elseif automatic then
         local pick = mode=="sharp" and {SharpEdges={AngleMin=q.angle}} or

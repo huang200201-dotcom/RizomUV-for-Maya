@@ -355,9 +355,10 @@ end
             return engine.read_result(out, meshes)
         prev_maps = self._state.uv_maps if self._state is not None else None
         results, map_info = engine.read_uv_result(out, meshes, prev_maps)
+        has_groups_or_locks = bool(g_key[0] or g_key[2])
         keep_cache = (
-            mode not in ("macro", "sharp", "mosaic")
-            and not (mode in ("seam_unfold", "seam_pack") and not full)
+            mode not in ("macro", "sharp", "mosaic", "seam_unfold", "seam_pack")
+            and not (mode in ("cut", "weld") and has_groups_or_locks)
         )
         if keep_cache:
             self._pending_commit = (geom_key, m_key, g_key, map_info)

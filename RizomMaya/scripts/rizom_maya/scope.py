@@ -1293,6 +1293,7 @@ def request(targets, mode, settings, anchor=None):
     if mode == "pack" or as_islands and data["group_mode"] and mode in ar.DISTRIBUTE + ar.GAP:
         _include_group_members(targets)
     data["full"] = all(t.full for t in targets)
+    data["complete_shells"] = all(t.complete_shells for t in targets)
     count = sum(len(t.shell_seeds) if as_islands else len(t.selected) for t in targets)
     minimum = 3 if mode in ar.DISTRIBUTE else 2 if mode in ar.GAP or mode in ar.ALIGN and as_islands else 0
     if count < minimum:
