@@ -1,4 +1,4 @@
-"""Drag this 1.4.2 installer into Maya, including when upgrading a live session."""
+"""Drag this 1.4.3 installer into Maya, including when upgrading a live session."""
 
 from pathlib import Path
 import runpy

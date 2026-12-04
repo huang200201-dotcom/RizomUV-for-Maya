@@ -1,4 +1,6 @@
 -- Executed by the installed RizomUV. Lua array positions are 1-based, native IDs are 0-based.
+local _bij_failed = 0
+
 local function task(name, args)
     local fn = assert(_G["Zom" .. name], "缺少 RizomUV 命令: Zom" .. name)
     local ok, r = pcall(fn, args)
@@ -6,7 +8,7 @@ local function task(name, args)
     if type(r) == "table" then
         if r.Error then error(name .. ": " .. tostring(r.Error.Msg or r.Error.Code)) end
         if r.BijectionFailedIslandIDs and #r.BijectionFailedIslandIDs > 0 then
-            error(name .. ": 有 " .. #r.BijectionFailedIslandIDs .. " 个 UV 壳无法展开，请补充切缝后重试。")
+            _bij_failed = #r.BijectionFailedIslandIDs
         end
     end
     return r
@@ -253,6 +255,7 @@ local _state = {
 }
 
 return function(q, input, output, arrangement)
+    _bij_failed = 0
     local mode = q.mode
     local automatic = mode=="sharp" or mode=="mosaic"
     local from_xyz = automatic or q.seam_reset
@@ -569,5 +572,8 @@ return function(q, input, output, arrangement)
                        CenterMode="BBox",Transform={c,-s,0, s,c,0, 0,0,1}})
     else error("未知操作：" .. tostring(mode)) end
     save_compact_uv(output, q.force_topo == true or not reuse, _state)
+    if response == "uv" and _bij_failed > 0 then
+        return "uv_warn|" .. tostring(_bij_failed)
+    end
     return response
 end

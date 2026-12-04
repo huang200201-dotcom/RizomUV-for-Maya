@@ -215,6 +215,7 @@ class _CanvasFilter(QtCore.QObject):
         self._service = service
         self._view = view
         self._swallow_release = False
+        self._press_info = None
 
     def eventFilter(self, obj, event):
         etype = event.type()
@@ -235,14 +236,81 @@ class _CanvasFilter(QtCore.QObject):
             w, h = obj.width(), obj.height()
             if bounds is not None and w > 0 and h > 0:
                 left, right, bottom, top = bounds
-                u = left + (pos.x() / w) * (right - left)
-                v = top - (pos.y() / h) * (top - bottom)
-                is_replace = not (event.modifiers() & (QtCore.Qt.ShiftModifier | QtCore.Qt.ControlModifier))
+                px_u = (right - left) / w
+                px_v = (top - bottom) / h
+                u = left + pos.x() * px_u
+                v = top - pos.y() * px_v
+                mods = event.modifiers()
+                shift = bool(mods & QtCore.Qt.ShiftModifier)
+                ctrl = bool(mods & QtCore.Qt.ControlModifier)
+                is_replace = not (shift or ctrl)
                 self._service.record_uv_click(u, v, is_replace)
+                if not (ctrl and not shift):
+                    self._service.begin_uv_gesture(("click", u, v, px_u, px_v), is_replace)
+                    self._press_info = (pos.x(), pos.y(), u, v, px_u, px_v, is_replace)
+                else:
+                    self._service.touch_uv_gesture()
+                    self._press_info = None
+            elif w > 0 and h > 0:
+                mods = event.modifiers()
+                shift = bool(mods & QtCore.Qt.ShiftModifier)
+                ctrl = bool(mods & QtCore.Qt.ControlModifier)
+                is_replace = not (shift or ctrl)
+                self._service.touch_uv_gesture()
+                self._press_info = ("pending", pos.x(), pos.y(), w, h, is_replace, ctrl and not shift)
+        elif (etype == QtCore.QEvent.MouseButtonDblClick and obj is self._view.canvas
+                and event.button() == QtCore.Qt.LeftButton
+                and not (event.modifiers() & QtCore.Qt.AltModifier)):
+            self._service.touch_uv_gesture()
         elif (etype == QtCore.QEvent.MouseButtonRelease and obj is self._view.canvas
-                and event.button() == QtCore.Qt.LeftButton and self._swallow_release):
-            self._swallow_release = False
-            return True
+                and event.button() == QtCore.Qt.LeftButton):
+            if self._swallow_release:
+                self._swallow_release = False
+                return True
+            if self._press_info is not None:
+                info = self._press_info
+                self._press_info = None
+                pos = event.position() if hasattr(event, "position") else event.localPos()
+                if info[0] == "pending":
+                    _, x0, y0, w0, h0, is_rep, is_desel = info
+                    x1, y1 = pos.x(), pos.y()
+                    self._service.touch_uv_gesture()
+                    if not is_desel:
+                        view, svc = self._view, self._service
+                        def _resolve_cold():
+                            svc.tick()
+                            b = view.bounds()
+                            if b is None or not isValid(view.canvas):
+                                return
+                            cw, ch = view.canvas.width() or w0, view.canvas.height() or h0
+                            if cw <= 0 or ch <= 0:
+                                return
+                            left, right, bottom, top = b
+                            pu = (right - left) / cw
+                            pv = (top - bottom) / ch
+                            u0 = left + x0 * pu
+                            v0 = top - y0 * pv
+                            svc.record_uv_click(u0, v0, is_rep)
+                            if math.hypot(x1 - x0, y1 - y0) > 6.0:
+                                u1 = left + x1 * pu
+                                v1 = top - y1 * pv
+                                svc.begin_uv_gesture(("box", min(u0, u1), min(v0, v1), max(u0, u1), max(v0, v1), pu, pv), is_rep)
+                            else:
+                                svc.begin_uv_gesture(("click", u0, v0, pu, pv), is_rep)
+                        QtCore.QTimer.singleShot(0, _resolve_cold)
+                else:
+                    x0, y0, u0, v0, px_u, px_v, _is_rep = info
+                    bounds = self._view.bounds()
+                    w, h = obj.width(), obj.height()
+                    if bounds is not None and w > 0 and h > 0 and math.hypot(pos.x() - x0, pos.y() - y0) > 6.0:
+                        left, right, bottom, top = bounds
+                        u1 = left + (pos.x() / w) * (right - left)
+                        v1 = top - (pos.y() / h) * (top - bottom)
+                        self._service.update_last_uv_gesture(
+                            ("box", min(u0, u1), min(v0, v1), max(u0, u1), max(v0, v1), px_u, px_v)
+                        )
+                    else:
+                        self._service.touch_uv_gesture()
         if etype in (QtCore.QEvent.Move, QtCore.QEvent.Resize):
             self._view.needs_place = True
             self._service.request_fast_sync()
@@ -364,6 +432,8 @@ class _Service:
         self._fast_scheduled = False
         self.last_uv_click = None
         self.last_replace_click = None
+        self.uv_gestures = []
+        self.last_uv_gesture_ts = 0.0
         self.timer = QtCore.QTimer()
         self.timer.timeout.connect(self.tick)
         self.registered = False
@@ -371,15 +441,40 @@ class _Service:
         event_names = set(om.MEventMessage.getEventNames())
         for event in ("SelectionChanged", "Undo", "Redo", "polyUVSetChanged"):
             if event in event_names:
-                self.callbacks.append(om.MEventMessage.addEventCallback(event, self.invalidate))
+                cb = self._on_selection_changed if event == "SelectionChanged" else self.invalidate
+                self.callbacks.append(om.MEventMessage.addEventCallback(event, cb))
         for event in (om.MSceneMessage.kBeforeNew, om.MSceneMessage.kBeforeOpen):
             self.callbacks.append(om.MSceneMessage.addCallback(event, self.scene_change))
+
+    def _on_selection_changed(self, *_):
+        if time.monotonic() - self.last_uv_gesture_ts > 0.45:
+            self.uv_gestures = []
+        self.invalidate()
 
     def record_uv_click(self, u, v, is_replace=True):
         now = time.monotonic()
         self.last_uv_click = (now, u, v)
         if is_replace:
             self.last_replace_click = (now, u, v)
+
+    def begin_uv_gesture(self, gesture, is_replace=True):
+        self.last_uv_gesture_ts = time.monotonic()
+        if is_replace:
+            self.uv_gestures = [gesture]
+        else:
+            self.uv_gestures.append(gesture)
+            if len(self.uv_gestures) > 64:
+                del self.uv_gestures[:-64]
+
+    def update_last_uv_gesture(self, gesture):
+        self.last_uv_gesture_ts = time.monotonic()
+        if self.uv_gestures:
+            self.uv_gestures[-1] = gesture
+        else:
+            self.uv_gestures = [gesture]
+
+    def touch_uv_gesture(self):
+        self.last_uv_gesture_ts = time.monotonic()
 
     def select_group_badge(self, view, token, mode="replace"):
         shapes = [shape for shape, _ in (view.shapes or ())]
@@ -489,6 +584,8 @@ class _Service:
         mark_display.clear_cache(shape)
 
     def scene_change(self, *_):
+        self.uv_gestures = []
+        self.last_uv_gesture_ts = 0.0
         for shape in list(self.nodes):
             self._forget(shape)
         self.invalidate()
@@ -655,6 +752,19 @@ def last_replace_click():
     if _service is None:
         return None
     return _service.last_replace_click
+
+
+def uv_edge_gestures():
+    """Return tuple of active UV Editor click/marquee gestures for single-side seam disambiguation."""
+    if _service is None or not _service.uv_gestures:
+        return ()
+    return tuple(_service.uv_gestures)
+
+
+def clear_uv_gestures():
+    if _service is not None:
+        _service.uv_gestures = []
+        _service.last_uv_gesture_ts = 0.0
 
 
 def stop():

@@ -18,7 +18,7 @@ def onMayaDroppedPythonFile(*args, **kwargs):
     modules = Path(cmds.internalVar(userAppDir=True)) / "modules"
     modules.mkdir(parents=True, exist_ok=True)
     mod = modules / "RizomMaya.mod"
-    spec = "+ RizomMaya 1.4.2 " + root.as_posix() + "\n"
+    spec = "+ RizomMaya 1.4.3 " + root.as_posix() + "\n"
     # Atomic replacement of this module's own registration only.
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp",
                                      dir=modules, delete=False) as file:
@@ -34,7 +34,7 @@ def onMayaDroppedPythonFile(*args, **kwargs):
     if known:
         loaded_from = Path(cmds.pluginInfo("rizomMayaPlugin",query=True,path=True)).resolve()
         version = cmds.pluginInfo("rizomMayaPlugin",query=True,version=True)
-        if loaded_from != plugin or version != "1.4.2":
+        if loaded_from != plugin or version != "1.4.3":
             previous = sys.modules.get("rizom_maya.panel")
             widget = getattr(previous, "_widget", None)
             running = getattr(previous, "_active", None) or getattr(widget, "active", None)

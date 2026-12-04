@@ -572,6 +572,13 @@ class Panel(Palette):
                         for t in targets)
             suffix = "   ·   共 %d 个%s" % (total, "固定点" if mode in ("pin","unpin","unpin_all") else "约束")
         else:
+            warn_count = 0
+            if isinstance(response, str) and response.startswith("uv_warn|"):
+                try:
+                    warn_count = int(response.split("|", 1)[1])
+                except ValueError:
+                    warn_count = 0
+                response = "uv"
             if response != "uv":
                 raise RuntimeError("未收到 RizomUV 的坐标结果。")
             meshes = [t.mesh for t in targets]
@@ -599,6 +606,8 @@ class Panel(Palette):
                 if mode in scope.TOPOLOGY_OPS:
                     count, unit = len(targets), "个模型"
             suffix = "   ·   %d %s" % (count, unit)
+            if warn_count > 0:
+                suffix += "（%d 个壳约束过密或存在局部翻转）" % warn_count
         undo = "   ·   Ctrl+Z" if changed and cmds.undoInfo(q=True,state=True) else ""
         self.status(name + ("完成" if changed else " · 无变化") + suffix + undo)
         _record_repeat(mode)

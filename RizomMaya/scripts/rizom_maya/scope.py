@@ -75,7 +75,164 @@ class Target:
     shell_ids: object = None
 
 
-def _target(mesh, kinds, mode, scope):
+def _seg_intersects_box(ax, ay, bx, by, u0, v0, u1, v1):
+    if max(ax, bx) < u0 or min(ax, bx) > u1 or max(ay, by) < v0 or min(ay, by) > v1:
+        return False
+    dx, dy = bx - ax, by - ay
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, ax - u0), (dx, u1 - ax), (-dy, ay - v0), (dy, v1 - ay)):
+        if abs(p) <= 1e-18:
+            if q < 0.0:
+                return False
+        else:
+            t = q / p
+            if p < 0.0:
+                if t > t1:
+                    return False
+                if t > t0:
+                    t0 = t
+            else:
+                if t < t0:
+                    return False
+                if t < t1:
+                    t1 = t
+    return t0 <= t1
+
+
+def _point_seg_dist2_px(px, py, ax, ay, bx, by, px_u, px_v):
+    inv_u = 1.0 / px_u if px_u > 1e-18 else 1.0
+    inv_v = 1.0 / px_v if px_v > 1e-18 else 1.0
+    return _point_seg_dist2(px * inv_u, py * inv_v, ax * inv_u, ay * inv_v, bx * inv_u, by * inv_v)
+
+
+def _filter_uv_edge_refs(mesh, shells, edge_refs, gestures):
+    """Disambiguate Maya UV Editor edge selections to the clicked/boxed UV seam side(s)."""
+    if not edge_refs or not gestures:
+        return edge_refs
+    uvs = mesh.uv
+    by_3d = {}
+    for f, k in edge_refs:
+        verts = mesh.faces[f]
+        uvrow = mesh.uv_faces[f]
+        nxt = (k + 1) % len(verts)
+        va, vb = verts[k], verts[nxt]
+        ekey = (va, vb) if va < vb else (vb, va)
+        u0, u1 = uvrow[k], uvrow[nxt]
+        uv_pair = (u0, u1) if u0 < u1 else (u1, u0)
+        by_3d.setdefault(ekey, {}).setdefault(uv_pair, []).append((f, k, u0, u1))
+
+    kept = []
+    non_split_segs = []
+    split_seams = []
+    for sides_map in by_3d.values():
+        if len(sides_map) <= 1:
+            for entries in sides_map.values():
+                for f, k, _u0, _u1 in entries:
+                    kept.append((f, k))
+                u0, u1 = entries[0][2], entries[0][3]
+                non_split_segs.append((uvs[u0], uvs[u1]))
+        else:
+            seam_idx = len(split_seams)
+            sides = []
+            for side_idx, (uv_pair, entries) in enumerate(sides_map.items()):
+                u0, u1 = entries[0][2], entries[0][3]
+                sides.append((
+                    seam_idx, side_idx, uv_pair, u0, u1, shells[u0],
+                    uvs[u0], uvs[u1], [(f, k) for f, k, _, _ in entries],
+                ))
+            split_seams.append(sides)
+
+    if not split_seams:
+        return edge_refs
+
+    kept_sides = set()
+    clicked_shells = set()
+    click_limit2 = 24.0 * 24.0
+
+    for g in gestures:
+        kind = g[0]
+        if kind == "box":
+            _, u0, v0, u1, v1 = g[:5]
+            matched = []
+            for sides in split_seams:
+                for s in sides:
+                    p0, p1 = s[6], s[7]
+                    if _seg_intersects_box(p0[0], p0[1], p1[0], p1[1], u0 - 1e-7, v0 - 1e-7, u1 + 1e-7, v1 + 1e-7):
+                        matched.append(s)
+            if not matched and len(g) >= 7:
+                pad_u = 3.0 * g[5]
+                pad_v = 3.0 * g[6]
+                for sides in split_seams:
+                    for s in sides:
+                        p0, p1 = s[6], s[7]
+                        if _seg_intersects_box(p0[0], p0[1], p1[0], p1[1], u0 - pad_u, v0 - pad_v, u1 + pad_u, v1 + pad_v):
+                            matched.append(s)
+            for s in matched:
+                kept_sides.add((s[0], s[1]))
+        elif kind == "click":
+            _, cu, cv, px_u, px_v = g
+            min_non_split = math.inf
+            for p0, p1 in non_split_segs:
+                d2 = _point_seg_dist2_px(cu, cv, p0[0], p0[1], p1[0], p1[1], px_u, px_v)
+                if d2 < min_non_split:
+                    min_non_split = d2
+            best_side = None
+            best_d2 = math.inf
+            best_other_d2 = math.inf
+            for sides in split_seams:
+                dists = [(_point_seg_dist2_px(cu, cv, s[6][0], s[6][1], s[7][0], s[7][1], px_u, px_v), s) for s in sides]
+                dists.sort(key=lambda item: item[0])
+                d0, s0 = dists[0]
+                d1 = dists[1][0]
+                if d0 < best_d2:
+                    best_d2 = d0
+                    best_side = s0
+                    best_other_d2 = d1
+            if (best_side is not None and best_d2 <= click_limit2
+                    and best_d2 <= min_non_split + 9.0
+                    and best_d2 < best_other_d2 - 1e-6):
+                kept_sides.add((best_side[0], best_side[1]))
+                clicked_shells.add(best_side[5])
+
+    if not kept_sides and not clicked_shells:
+        return edge_refs
+
+    # Propagate along connected UV-vertex chains of split seam half-edges
+    # (handles double-clicked border loops AND single-shell cylinder self-seams).
+    if kept_sides:
+        uv_adj = {}
+        for sides in split_seams:
+            for s in sides:
+                key = (s[0], s[1])
+                uv_adj.setdefault(s[3], []).append(key)
+                uv_adj.setdefault(s[4], []).append(key)
+        seam_decided = {seam_idx for seam_idx, _ in kept_sides}
+        queue = list(kept_sides)
+        idx = 0
+        while idx < len(queue):
+            seam_idx, side_idx = queue[idx]
+            idx += 1
+            s = split_seams[seam_idx][side_idx]
+            for uv_id in (s[3], s[4]):
+                for nb in uv_adj.get(uv_id, ()):
+                    nb_seam = nb[0]
+                    if nb_seam not in seam_decided:
+                        seam_decided.add(nb_seam)
+                        kept_sides.add(nb)
+                        queue.append(nb)
+
+    for seam_idx, sides in enumerate(split_seams):
+        chosen = [s for s in sides if (seam_idx, s[1]) in kept_sides]
+        if not chosen and clicked_shells:
+            by_shell = [s for s in sides if s[5] in clicked_shells]
+            if 0 < len(by_shell) < len(sides):
+                chosen = by_shell
+        for s in (chosen if chosen else sides):
+            kept.extend(s[8])
+    return kept
+
+
+def _target(mesh, kinds, mode, scope, uv_gestures=()):
     fn = om.MFnMesh(mesh.dag)
     vertices, edges, faces, uvs = (kinds.get(x, set()) for x in ("点","边","面","UV"))
     obj = "模型" in kinds or scope == "object"
@@ -103,17 +260,23 @@ def _target(mesh, kinds, mode, scope):
                 nxt = (k+1) % len(verts)
                 a,b = verts[k],verts[nxt]
                 if ((a,b) if a < b else (b,a)) in edge_vertices:
-                    selected.update((u,uvrow[nxt]))
                     edge_refs.append((f,k))
         count += len(verts)
+    shell_count, native_shells = fn.getUvShellsIds(mesh.uv_set)
+    shells = list(native_shells)
+    if edge_refs:
+        if not obj and mode not in ("cut", "weld") and uv_gestures:
+            edge_refs = _filter_uv_edge_refs(mesh, shells, edge_refs, uv_gestures)
+        for f, k in edge_refs:
+            uvrow = mesh.uv_faces[f]
+            selected.add(uvrow[k])
+            selected.add(uvrow[(k + 1) % len(uvrow)])
     if selected.difference(refs):
         raise ValueError("选区包含未分配给面的 UV。")
     if obj:
         selected = set(refs)
     if not selected and not from_geometry:
         raise ValueError("所选组件没有可处理的 UV。")
-    shell_count, native_shells = fn.getUvShellsIds(mesh.uv_set)
-    shells = list(native_shells)
     full = len(selected) == len(refs)
     all_shells = full or (shell_count == 1 and bool(selected))
     touched = set() if all_shells else {shells[u] for u in selected}
@@ -212,11 +375,14 @@ def selection_items(with_ids=True):
     return shapes
 
 
-def capture(mode, scope="auto"):
+def capture(mode, scope="auto", uv_gestures=None):
     shapes = selection_items()
     if not shapes:
         raise ValueError("请在 Maya 视口或 UV 编辑器里选择模型或组件。")
-    return [_target(host.Snapshot.read(host._mesh_path(name)), item, mode, scope) for name,item in shapes.items()]
+    if uv_gestures is None:
+        from . import uv_marks
+        uv_gestures = uv_marks.uv_edge_gestures()
+    return [_target(host.Snapshot.read(host._mesh_path(name)), item, mode, scope, uv_gestures) for name,item in shapes.items()]
 
 
 def _point_seg_dist2(px, py, ax, ay, bx, by):
@@ -1125,6 +1291,8 @@ def apply_selection(targets, kind, ids):
                 start = value
             previous = value
     if result:
+        from . import uv_marks
+        uv_marks.clear_uv_gestures()
         cmds.select(result, replace=True)
     return count
 
@@ -1172,6 +1340,8 @@ def select_marks(kind):
             selection.add((t.mesh.dag, obj))
             count += len(indices)
     if count:
+        from . import uv_marks
+        uv_marks.clear_uv_gestures()
         om.MGlobal.setActiveSelectionList(selection)
     return count
 
